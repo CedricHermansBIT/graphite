@@ -219,6 +219,12 @@ pub struct RenderParams {
     pub node_scale: f32,
     pub canvas_foreground: Color32,
     pub canvas_background: Color32,
+    /// Theme-aware highlight for selected segments and links.
+    pub selection_color: Color32,
+    /// Neutral color for segments whose color-mode value is missing.
+    pub missing_color: Color32,
+    /// Dim the base graph so an active path/walk overlay stands out.
+    pub dim_base: bool,
 }
 
 impl Default for RenderParams {
@@ -237,6 +243,9 @@ impl Default for RenderParams {
             node_scale: 1.0,
             canvas_foreground: Color32::from_rgb(190, 205, 226),
             canvas_background: Color32::from_rgb(20, 22, 28),
+            selection_color: Color32::from_rgb(255, 72, 170),
+            missing_color: Color32::from_rgb(118, 126, 140),
+            dim_base: false,
         }
     }
 }
@@ -422,7 +431,7 @@ fn draw_graph_inner(
                 continue;
             }
             let color = if is_selected {
-                Color32::from_rgba_unmultiplied(255, 200, 50, 220)
+                params.selection_color
             } else {
                 Color32::from_rgba_unmultiplied(
                     params.canvas_foreground.r(),
@@ -502,9 +511,12 @@ fn draw_graph_inner(
         }
 
         let is_selected = selection.nodes.contains(&ni);
-        let base_color = node_color(node, params);
+        let mut base_color = node_color(node, params);
+        if params.dim_base && !is_selected {
+            base_color = base_color.gamma_multiply(0.35);
+        }
         let border_color = if is_selected {
-            Color32::from_rgb(255, 220, 50)
+            params.selection_color
         } else {
             base_color.gamma_multiply(0.55)
         };
@@ -1026,7 +1038,10 @@ fn distance_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
 fn node_color(node: &NodeInfo, params: &RenderParams) -> Color32 {
     match params.color_mode {
         ColorMode::Depth => {
-            let d = node.depth.unwrap_or(0.0) as f32;
+            let Some(d) = node.depth else {
+                return params.missing_color;
+            };
+            let d = d as f32;
             let min_val = params.min_depth_color.max(0.1);
             let max_val = params.max_depth_color.max(min_val + 1.0);
             let val = d.max(min_val);
@@ -1046,7 +1061,10 @@ fn node_color(node: &NodeInfo, params: &RenderParams) -> Color32 {
         }
         ColorMode::Uniform => Color32::from_rgb(70, 130, 200),
         ColorMode::ReadCount => {
-            let rc = node.read_count.unwrap_or(0) as f32;
+            let Some(rc) = node.read_count else {
+                return params.missing_color;
+            };
+            let rc = rc as f32;
             let min_val = params.min_depth_color.max(0.1);
             let max_val = params.max_depth_color.max(min_val + 1.0);
             let val = rc.max(min_val);

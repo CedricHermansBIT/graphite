@@ -4,8 +4,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use egui::Context;
 use egui::containers::panel::{CentralPanel, Panel};
-use egui::{Color32, Context};
 
 use crate::app_core::{AppCore, OutputKind};
 use crate::export::AssemblyStats;
@@ -423,7 +423,7 @@ impl GfaApp {
                     }
                     LoadState::Error(msg) => {
                         ui.centered_and_justified(|ui| {
-                            ui.colored_label(Color32::RED, msg);
+                            ui.colored_label(self.core.display.theme.error_color(), msg);
                         });
                         return;
                     }

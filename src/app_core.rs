@@ -695,6 +695,10 @@ impl AppCore {
             node_scale: self.display.node_scale,
             canvas_foreground: self.display.theme.canvas_foreground(),
             canvas_background: self.display.theme.canvas_background(),
+            selection_color: self.display.theme.selection_color(),
+            missing_color: self.display.theme.missing_data_color(),
+            dim_base: self.overlays.selected_path.is_some()
+                || self.overlays.selected_walk.is_some(),
         }
     }
 
@@ -825,9 +829,9 @@ impl AppCore {
             painter.circle_stroke(
                 screen,
                 12.0,
-                egui::Stroke::new(2.0, Color32::from_rgb(255, 200, 50)),
+                egui::Stroke::new(2.0, self.display.theme.selection_color()),
             );
-            painter.circle_filled(screen, 4.0, Color32::from_rgb(255, 200, 50));
+            painter.circle_filled(screen, 4.0, self.display.theme.selection_color());
         }
 
         if layout_running {
@@ -840,7 +844,7 @@ impl AppCore {
                     format!("Layout: iter {}", layout.iteration)
                 },
                 egui::FontId::proportional(11.0),
-                Color32::from_rgb(100, 200, 100),
+                self.display.theme.success_color(),
             );
         }
 

@@ -81,6 +81,39 @@ impl ThemePreset {
         }
     }
 
+    /// Highlight for selected graph elements. Magenta stays distinct from the
+    /// perceptual depth/length colormaps and from path/walk overlay colors.
+    pub fn selection_color(self) -> Color32 {
+        match self {
+            Self::Graphite | Self::Midnight => Color32::from_rgb(255, 72, 170),
+            Self::Light | Self::Paper => Color32::from_rgb(196, 0, 120),
+        }
+    }
+
+    /// Neutral color for segments without a value for the active color mode.
+    pub fn missing_data_color(self) -> Color32 {
+        match self {
+            Self::Graphite | Self::Midnight => Color32::from_rgb(118, 126, 140),
+            Self::Light | Self::Paper => Color32::from_rgb(160, 164, 172),
+        }
+    }
+
+    /// Positive status text (for example "Layout running").
+    pub fn success_color(self) -> Color32 {
+        match self {
+            Self::Graphite | Self::Midnight => Color32::from_rgb(120, 210, 130),
+            Self::Light | Self::Paper => Color32::from_rgb(25, 125, 60),
+        }
+    }
+
+    /// Error text and error accents.
+    pub fn error_color(self) -> Color32 {
+        match self {
+            Self::Graphite | Self::Midnight => Color32::from_rgb(255, 125, 115),
+            Self::Light | Self::Paper => Color32::from_rgb(185, 35, 35),
+        }
+    }
+
     pub fn canvas_foreground(self) -> Color32 {
         match self {
             Self::Graphite => Color32::from_rgb(190, 205, 226),
