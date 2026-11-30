@@ -4,7 +4,10 @@ use egui::containers::panel::{CentralPanel, Panel};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
-    sync::{Arc, Mutex, atomic::AtomicBool},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU8, Ordering},
+    },
     time::Duration,
 };
 use wasm_bindgen::{JsCast, prelude::*};
@@ -13,9 +16,10 @@ use wasm_bindgen_futures::{JsFuture, spawn_local};
 use crate::{
     app_core::{AppCore, OutputKind},
     export::{self, AssemblyStats},
+    filter::FilterParams,
     gfa::{self, GfaGraph},
     graph::ViewGraph,
-    layout::{Layout, LayoutBackend, LayoutParams},
+    layout::{Layout, LayoutBackend, LayoutCache, LayoutParams, ReuseReport},
     session::{self, Session},
     ui::{DisplayOptions, EmptyState, EmptyStateAction, drop_overlay, empty_state, error_state},
     visuals::configure_style,
@@ -43,6 +47,25 @@ struct FinishedWebLoad {
 }
 
 type WebLoadQueue = Arc<Mutex<Option<FinishedWebLoad>>>;
+
+/// A filter rebuild running on the worker pool while the previous graph
+/// stays on screen.
+struct WebRebuild {
+    cancel: Arc<AtomicBool>,
+    stage: Arc<AtomicU8>,
+}
+
+struct RebuiltWebGraph {
+    filter: FilterParams,
+    view: ViewGraph,
+    layout: Layout,
+    cache: Arc<LayoutCache>,
+    reuse: ReuseReport,
+}
+
+/// Finished rebuilds, tagged with their job's cancel flag so results of
+/// cancelled or superseded jobs are discarded.
+type WebRebuildQueue = Arc<Mutex<Vec<(Arc<AtomicBool>, Result<RebuiltWebGraph, String>)>>>;
 
 #[wasm_bindgen]
 pub struct WebHandle {
@@ -114,13 +137,16 @@ struct WebApp {
     file_targets: Rc<RefCell<Vec<(Rect, InputMode)>>>,
     file_pointer_opened: Rc<Cell<bool>>,
     filename: String,
-    gfa: Option<GfaGraph>,
+    gfa: Option<Arc<GfaGraph>>,
     view: Option<ViewGraph>,
     layout: Option<Layout>,
     stats: Option<AssemblyStats>,
     pending_session: Option<Session>,
     running: bool,
     error_message: Option<String>,
+    layout_cache: Option<Arc<LayoutCache>>,
+    rebuild_job: Option<WebRebuild>,
+    rebuild_queue: WebRebuildQueue,
 }
 
 impl WebApp {
@@ -216,6 +242,9 @@ impl WebApp {
             pending_session: None,
             running: true,
             error_message: None,
+            layout_cache: None,
+            rebuild_job: None,
+            rebuild_queue: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -338,8 +367,11 @@ impl WebApp {
                 if let Some(saved) = &session {
                     self.core.restore_session_ui(saved);
                 }
+                // A newly loaded graph supersedes any rebuild of the old one.
+                self.abort_rebuild();
+                self.layout_cache = None;
                 self.stats = Some(stats);
-                self.gfa = Some(gfa);
+                self.gfa = Some(Arc::new(gfa));
                 self.view = Some(view);
                 self.layout = Some(layout);
             }
@@ -351,28 +383,171 @@ impl WebApp {
         }
     }
 
+    /// Rebuild the filtered view on the worker pool, reusing the geometry of
+    /// unchanged components. The previous graph stays visible meanwhile.
     fn rebuild(&mut self) {
-        if let Some(gfa) = &self.gfa {
-            let view = ViewGraph::from_gfa(gfa, &self.core.filter);
-            match Layout::try_new_with_graph_backend(
-                &view,
-                LayoutBackend::Rust,
-                &AtomicBool::new(false),
-            ) {
-                Ok(layout) => {
-                    self.core.status_msg = format!(
-                        "Showing {} segments and {} links",
-                        view.node_count(),
-                        view.edge_count()
+        self.finish_edit();
+        if self.gfa.is_none() || self.view.is_none() || self.layout.is_none() {
+            return;
+        }
+        // Supersede a running rebuild; the new one carries the latest filter.
+        self.abort_rebuild();
+        let (Some(gfa), Some(view), Some(layout)) = (&self.gfa, &self.view, &self.layout) else {
+            return;
+        };
+        let cache = Arc::new(LayoutCache::capture(
+            self.layout_cache.as_deref(),
+            gfa.segments.len(),
+            view,
+            layout,
+        ));
+        let gfa = Arc::clone(gfa);
+        let filter = self.core.filter.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stage = Arc::new(AtomicU8::new(0));
+        let queue = self.rebuild_queue.clone();
+        let (job_cancel, job_stage) = (cancel.clone(), stage.clone());
+        rayon::spawn(move || {
+            let result = (|| -> anyhow::Result<RebuiltWebGraph> {
+                let view = ViewGraph::from_gfa(&gfa, &filter);
+                anyhow::ensure!(!job_cancel.load(Ordering::Relaxed), "Layout cancelled");
+                job_stage.store(1, Ordering::Relaxed);
+                let (layout, reuse) =
+                    Layout::try_new_reusing(&view, LayoutBackend::Rust, &job_cancel, &cache)?;
+                Ok(RebuiltWebGraph {
+                    filter,
+                    view,
+                    layout,
+                    cache,
+                    reuse,
+                })
+            })()
+            .map_err(|error| format!("{error:#}"));
+            if !job_cancel.load(Ordering::Relaxed)
+                && let Ok(mut finished) = queue.lock()
+            {
+                finished.push((job_cancel, result));
+            }
+        });
+        self.rebuild_job = Some(WebRebuild { cancel, stage });
+        self.core.grabbed_phys = None;
+        self.core.grab_world = None;
+        self.core.status_msg = "Updating filtered graph…".into();
+    }
+
+    /// Stop a running rebuild without touching the filter or status.
+    fn abort_rebuild(&mut self) -> bool {
+        let Some(job) = self.rebuild_job.take() else {
+            return false;
+        };
+        job.cancel.store(true, Ordering::Relaxed);
+        true
+    }
+
+    /// User-requested cancel: keep the previous graph and applied filter.
+    fn cancel_rebuild(&mut self) {
+        if self.abort_rebuild() {
+            self.core.filter = self.core.applied_filter.clone();
+            self.core.status_msg = "Filter update cancelled.".into();
+        }
+    }
+
+    fn poll_rebuild(&mut self) {
+        // Never block the browser main thread on this lock.
+        let finished = match self.rebuild_queue.try_lock() {
+            Ok(mut queue) => std::mem::take(&mut *queue),
+            Err(_) => return,
+        };
+        let Some(job) = &self.rebuild_job else {
+            return;
+        };
+        let Some((_, result)) = finished
+            .into_iter()
+            .find(|(token, _)| Arc::ptr_eq(token, &job.cancel))
+        else {
+            return;
+        };
+        self.rebuild_job = None;
+        match result {
+            Ok(rebuilt) => {
+                let RebuiltWebGraph {
+                    filter,
+                    view,
+                    layout,
+                    cache,
+                    reuse,
+                } = rebuilt;
+                if let (Some(old_view), Some(old_layout)) = (&self.view, &self.layout) {
+                    self.core.reset_for_rebuild(
+                        (old_view, old_layout),
+                        &view,
+                        &layout,
+                        &reuse,
+                        filter,
                     );
-                    let filter = self.core.filter.clone();
+                } else {
                     self.core.reset_for_graph(&view, filter);
-                    self.view = Some(view);
-                    self.layout = Some(layout);
                 }
-                Err(error) => self.core.status_msg = format!("Layout failed: {error:#}"),
+                self.core.status_msg = format!(
+                    "Showing {} segments and {} links; kept positions of {} of {} components.",
+                    view.node_count(),
+                    view.edge_count(),
+                    reuse.reused_components,
+                    reuse.components
+                );
+                self.view = Some(view);
+                self.layout = Some(layout);
+                self.layout_cache = Some(cache);
+            }
+            Err(error) => {
+                self.core.filter = self.core.applied_filter.clone();
+                self.core.status_msg = format!("Layout failed: {error}");
             }
         }
+    }
+
+    /// Dimmed previous graph with progress and Cancel while a rebuild runs.
+    /// Returns false when no rebuild is running.
+    fn rebuild_preview(&mut self, ui: &mut egui::Ui) -> bool {
+        let Some(job) = &self.rebuild_job else {
+            return false;
+        };
+        let stage = if job.stage.load(Ordering::Relaxed) == 0 {
+            "Filtering and finding components…"
+        } else {
+            "Reusing positions and laying out changed components…"
+        };
+        let response = ui.allocate_response(ui.available_size(), egui::Sense::hover());
+        if let (Some(gfa), Some(view), Some(layout)) = (&self.gfa, &self.view, &self.layout) {
+            self.core
+                .draw_canvas_contents(ui, &response, gfa, view, layout, false);
+        }
+        let viewport = response.rect;
+        ui.painter().rect_filled(
+            viewport,
+            0.0,
+            self.core
+                .display
+                .theme
+                .canvas_background()
+                .gamma_multiply(0.6),
+        );
+        let card = Rect::from_center_size(viewport.center(), egui::vec2(340.0, 120.0));
+        let mut cancel = false;
+        ui.scope_builder(egui::UiBuilder::new().max_rect(card), |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.vertical_centered(|ui| {
+                    ui.spinner();
+                    ui.label(stage);
+                    cancel = ui.button("Cancel").clicked();
+                });
+            });
+        });
+        if cancel {
+            self.cancel_rebuild();
+        }
+        ui.ctx().request_repaint_after(Duration::from_millis(50));
+        true
     }
 
     fn output(&mut self, kind: OutputKind) {
@@ -526,7 +701,7 @@ impl WebApp {
                     &ctx,
                     self.gfa.is_some(),
                     true,
-                    self.gfa.as_ref(),
+                    self.gfa.as_deref(),
                     self.view.as_ref(),
                 );
                 if let Some(redo) = actions.undo_redo {
@@ -545,7 +720,7 @@ impl WebApp {
     fn left_panel(&mut self, root: &mut egui::Ui) {
         if let Some(action) = self.core.show_left_panel(
             root,
-            self.gfa.as_ref(),
+            self.gfa.as_deref(),
             self.view.as_ref(),
             self.stats.as_ref(),
             true,
@@ -558,14 +733,14 @@ impl WebApp {
     fn right_panel(&mut self, root: &mut egui::Ui) {
         let mut actions = self
             .core
-            .show_right_panel(root, self.gfa.as_ref(), self.view.as_ref());
+            .show_right_panel(root, self.gfa.as_deref(), self.view.as_ref());
         self.core
             .apply_right_panel_actions(self.view.as_ref(), &mut actions);
 
         if actions.copy_sequence {
             self.core.copy_selected_sequences_to_clipboard(
                 &root.ctx().clone(),
-                self.gfa.as_ref(),
+                self.gfa.as_deref(),
                 self.view.as_ref(),
             );
         }
@@ -648,6 +823,9 @@ impl WebApp {
                     self.start_card(ui);
                     return;
                 }
+                if self.rebuild_preview(ui) {
+                    return;
+                }
                 let response =
                     ui.allocate_response(ui.available_size(), egui::Sense::click_and_drag());
                 let vp = response.rect;
@@ -695,6 +873,7 @@ impl eframe::App for WebApp {
         let ctx = root.ctx().clone();
         self.poll_load();
         self.accept_dropped_file(&ctx);
+        self.poll_rebuild();
         let incoming = self.incoming.borrow_mut().take();
         if let Some(result) = incoming {
             match result {
@@ -729,7 +908,7 @@ impl eframe::App for WebApp {
         if shortcuts.copy {
             self.core.copy_selected_sequences_to_clipboard(
                 &ctx,
-                self.gfa.as_ref(),
+                self.gfa.as_deref(),
                 self.view.as_ref(),
             );
         }
@@ -751,7 +930,7 @@ impl eframe::App for WebApp {
                     }
                 });
         }
-        self.core.diagnostics_window(&ctx, self.gfa.as_ref());
+        self.core.diagnostics_window(&ctx, self.gfa.as_deref());
         if self.running && self.core.grabbed_phys.is_none() {
             if let (Some(view), Some(layout)) = (&self.view, &mut self.layout) {
                 let start = js_sys::Date::now();
@@ -772,7 +951,7 @@ impl eframe::App for WebApp {
                 core.render_cache = None;
             }
         }
-        if self.core.pending_rebuild.is_some() || self.loading {
+        if self.core.pending_rebuild.is_some() || self.loading || self.rebuild_job.is_some() {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
     }

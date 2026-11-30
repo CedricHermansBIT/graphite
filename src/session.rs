@@ -87,7 +87,7 @@ impl Session {
                 .iter()
                 .map(|node| node.name.to_string())
                 .collect(),
-            point_counts: layout.node_pts_count.clone(),
+            point_counts: layout.node_pts_count.to_vec(),
             positions: layout.positions.clone(),
             selection: selected_nodes,
             zoom,
@@ -189,7 +189,7 @@ impl Session {
             "Session segments do not match the filtered graph"
         );
         ensure!(
-            self.point_counts == layout.node_pts_count,
+            self.point_counts[..] == layout.node_pts_count[..],
             "Session geometry is incompatible with this layout version"
         );
         ensure!(

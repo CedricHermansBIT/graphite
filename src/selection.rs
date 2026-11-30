@@ -61,9 +61,14 @@ impl Selection {
     }
 
     /// Add `nodes` to the current selection.
-    #[allow(dead_code)]
     pub fn extend_nodes(&mut self, nodes: impl IntoIterator<Item = usize>) {
         self.nodes.extend(nodes);
+        self.bump();
+    }
+
+    /// Add `edges` (as `(from, to)` node pairs) to the current selection.
+    pub fn extend_edges(&mut self, edges: impl IntoIterator<Item = (usize, usize)>) {
+        self.edges.extend(edges);
         self.bump();
     }
 

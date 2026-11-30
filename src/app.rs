@@ -11,9 +11,9 @@ use crate::app_core::{AppCore, OutputKind};
 use crate::export::AssemblyStats;
 use crate::gfa::GfaGraph;
 use crate::graph::ViewGraph;
-use crate::layout::{Layout, LayoutBackend, LayoutRunner};
+use crate::layout::{Layout, LayoutBackend, LayoutCache, LayoutRunner};
 use crate::session::{Preferences, Session};
-use crate::tasks::{LoadJob, LoadRequest, PreparedGraph};
+use crate::tasks::{LoadJob, LoadRequest, PreparedGraph, RebuildBasis};
 use crate::ui::{
     DisplayOptions, EmptyState, EmptyStateAction, drop_overlay, empty_state, error_state,
 };
@@ -34,6 +34,8 @@ enum LoadState {
         view: Arc<ViewGraph>,
         layout_runner: LayoutRunner,
         layout_snapshot: Arc<Layout>,
+        /// Geometry of filtered-out segments, reused by later rebuilds.
+        layout_cache: Option<Arc<LayoutCache>>,
     },
     Error(String),
 }
@@ -114,6 +116,7 @@ impl GfaApp {
     }
 
     fn begin_load(&mut self, request: LoadRequest) {
+        let rebuild = matches!(request, LoadRequest::Rebuild { .. });
         self.cancel_load();
         self.finish_edit();
         if let LoadState::Loaded { layout_runner, .. } = &self.load_state {
@@ -131,7 +134,10 @@ impl GfaApp {
         self.previous_load = Some(Box::new(old));
         self.core.grabbed_phys = None;
         self.core.grab_world = None;
-        self.core.render_cache = None;
+        if !rebuild {
+            // A rebuild keeps drawing the previous graph (and its cache).
+            self.core.render_cache = None;
+        }
     }
 
     fn cancel_load(&mut self) {
@@ -163,17 +169,49 @@ impl GfaApp {
                     runner,
                     snapshot,
                     session,
+                    layout_cache,
+                    reuse,
                 }) => {
-                    self.previous_load = None;
+                    // Keep the replaced graph until the view state is mapped
+                    // onto the new one; dropping it stops its runner.
+                    let previous = self.previous_load.take();
                     self.source_path = Some(source);
-                    self.core.reset_for_graph(&view, filter);
-                    self.core.show_diagnostics = !gfa.diagnostics.is_empty();
-                    self.core.status_msg = format!(
-                        "Loaded {} segments, {} links, {} warnings.",
-                        gfa.segments.len(),
-                        gfa.links.len(),
-                        gfa.diagnostics.len()
-                    );
+                    match (&reuse, previous.as_deref()) {
+                        (
+                            Some(reuse),
+                            Some(LoadState::Loaded {
+                                view: old_view,
+                                layout_snapshot: old_layout,
+                                ..
+                            }),
+                        ) => {
+                            self.core.reset_for_rebuild(
+                                (&**old_view, &**old_layout),
+                                &view,
+                                &snapshot,
+                                reuse,
+                                filter,
+                            );
+                            self.core.status_msg = format!(
+                                "Showing {} segments and {} links; kept positions of {} of {} components.",
+                                view.node_count(),
+                                view.edge_count(),
+                                reuse.reused_components,
+                                reuse.components
+                            );
+                        }
+                        _ => {
+                            self.core.reset_for_graph(&view, filter);
+                            self.core.show_diagnostics = !gfa.diagnostics.is_empty();
+                            self.core.status_msg = format!(
+                                "Loaded {} segments, {} links, {} warnings.",
+                                gfa.segments.len(),
+                                gfa.links.len(),
+                                gfa.diagnostics.len()
+                            );
+                        }
+                    }
+                    drop(previous);
                     if let Some(session) = &session {
                         self.core.restore_session_ui(session);
                         configure_style(ctx, self.core.display.theme);
@@ -184,6 +222,7 @@ impl GfaApp {
                         view,
                         layout_runner: runner,
                         layout_snapshot: Arc::new(snapshot),
+                        layout_cache,
                     };
                     if let Some(path) = self.pending_recent.take() {
                         self.preferences
@@ -236,10 +275,22 @@ impl GfaApp {
     }
 
     fn rebuild_view(&mut self) {
-        if let LoadState::Loaded { gfa, .. } = &self.load_state {
+        if let LoadState::Loaded {
+            gfa,
+            view,
+            layout_snapshot,
+            layout_cache,
+            ..
+        } = &self.load_state
+        {
             let request = LoadRequest::Rebuild {
                 gfa: gfa.clone(),
                 source: self.source_path.clone().unwrap_or_default(),
+                previous: Some(RebuildBasis {
+                    view: view.clone(),
+                    layout: layout_snapshot.clone(),
+                    cache: layout_cache.clone(),
+                }),
             };
             self.core.status_msg = "Updating filtered graph…".into();
             self.begin_load(request);
@@ -338,12 +389,21 @@ impl GfaApp {
             LoadState::Loaded {
                 gfa, view, stats, ..
             } => (Some(gfa.as_ref()), Some(view.as_ref()), Some(stats), true),
-            LoadState::Loading(_) => (None, None, None, false),
+            // While a filter rebuild runs, keep showing the previous graph's
+            // panels read-only instead of "No file loaded".
+            LoadState::Loading(_) => match self.previous_load.as_deref() {
+                Some(LoadState::Loaded {
+                    gfa, view, stats, ..
+                }) => (Some(gfa.as_ref()), Some(view.as_ref()), Some(stats), false),
+                _ => (None, None, None, false),
+            },
             _ => (None, None, None, true),
         };
+        let loaded = matches!(self.load_state, LoadState::Loaded { .. });
         if let Some(action) = self
             .core
             .show_left_panel(root_ui, gfa, view, stats, filter_enabled)
+            && loaded
             && let (Some(gfa), Some(view)) = (gfa, view)
         {
             self.core.apply_overlay_action(gfa, view, action);
@@ -353,11 +413,19 @@ impl GfaApp {
 
     fn right_panel(&mut self, root_ui: &mut egui::Ui) {
         let ctx = root_ui.ctx().clone();
-        let (gfa, view) = match &self.load_state {
-            LoadState::Loaded { gfa, view, .. } => (Some(gfa.as_ref()), Some(view.as_ref())),
+        let (gfa, view) = match (&self.load_state, self.previous_load.as_deref()) {
+            (LoadState::Loaded { gfa, view, .. }, _) => (Some(gfa.as_ref()), Some(view.as_ref())),
+            // Read-only view of the previous graph during a filter rebuild.
+            (LoadState::Loading(_), Some(LoadState::Loaded { gfa, view, .. })) => {
+                (Some(gfa.as_ref()), Some(view.as_ref()))
+            }
             _ => (None, None),
         };
         let mut actions = self.core.show_right_panel(root_ui, gfa, view);
+        if !matches!(self.load_state, LoadState::Loaded { .. }) {
+            // Node indices refer to the view being replaced; drop actions.
+            return;
+        }
         self.core.apply_right_panel_actions(view, &mut actions);
 
         if actions.copy_sequence {
@@ -388,6 +456,8 @@ impl GfaApp {
                 let allow_cache = core.grabbed_phys.is_none();
                 core.refresh_render_cache(view, layout_snapshot, allow_cache);
             }
+            // The previous graph stays on screen during a filter rebuild.
+            LoadState::Loading(job) if job.is_rebuild() => {}
             _ => core.render_cache = None,
         }
     }
@@ -426,6 +496,54 @@ impl GfaApp {
                     }
                     LoadState::Loading(job) => {
                         let stage = job.stage();
+                        // A filter rebuild keeps the previous graph visible,
+                        // dimmed and inert, under the progress card.
+                        let preview = match self.previous_load.as_deref() {
+                            Some(LoadState::Loaded {
+                                gfa,
+                                view,
+                                layout_snapshot,
+                                ..
+                            }) if job.is_rebuild() => {
+                                Some((gfa.clone(), view.clone(), layout_snapshot.clone()))
+                            }
+                            _ => None,
+                        };
+                        if let Some((gfa, view, layout)) = preview {
+                            let response =
+                                ui.allocate_response(ui.available_size(), egui::Sense::hover());
+                            self.core.refresh_render_cache(&view, &layout, true);
+                            self.core
+                                .draw_canvas_contents(ui, &response, &gfa, &view, &layout, false);
+                            let viewport = response.rect;
+                            ui.painter().rect_filled(
+                                viewport,
+                                0.0,
+                                self.core
+                                    .display
+                                    .theme
+                                    .canvas_background()
+                                    .gamma_multiply(0.6),
+                            );
+                            let card = egui::Rect::from_center_size(
+                                viewport.center(),
+                                egui::vec2(340.0, 120.0),
+                            );
+                            let mut cancel = false;
+                            ui.scope_builder(egui::UiBuilder::new().max_rect(card), |ui| {
+                                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                                    ui.vertical_centered(|ui| {
+                                        ui.spinner();
+                                        ui.label(stage);
+                                        cancel = ui.button("Cancel").clicked();
+                                    });
+                                });
+                            });
+                            if cancel {
+                                self.cancel_load();
+                            }
+                            return;
+                        }
                         ui.centered_and_justified(|ui| {
                             ui.vertical_centered(|ui| {
                                 ui.spinner();

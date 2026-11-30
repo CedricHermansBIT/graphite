@@ -3,7 +3,7 @@
 //! We deliberately avoid petgraph for the hot rendering path because we need
 //! very cheap adjacency queries on potentially millions of nodes/edges.
 
-use ahash::{AHashMap, AHashSet};
+use ahash::AHashSet;
 use std::sync::Arc;
 
 use crate::filter::{ComponentSort, ComponentSortOrder, ComponentTopology, FilterParams};
@@ -67,12 +67,91 @@ pub struct ComponentSummary {
     pub total_read_count: Option<u64>,
 }
 
+/// Dense GFA segment index → view node index lookup.
+///
+/// Segment indices are dense (`0..gfa.segments.len()`), so a flat table costs
+/// 8 bytes per GFA segment instead of ~36 bytes per visible node in a hash map,
+/// while keeping the map-style `.get(&segment)` and `[&segment]` call sites.
+#[derive(Clone, Debug, Default)]
+pub struct SegmentNodeMap {
+    nodes: Vec<usize>,
+    len: usize,
+}
+
+// The rest of the map-style API is kept for call sites outside the viewer.
+#[allow(dead_code)]
+impl SegmentNodeMap {
+    const ABSENT: usize = usize::MAX;
+
+    /// View node showing `segment`, if it is visible.
+    #[inline]
+    pub fn get(&self, segment: &usize) -> Option<&usize> {
+        self.nodes
+            .get(*segment)
+            .filter(|&&node| node != Self::ABSENT)
+    }
+
+    #[inline]
+    pub fn contains_key(&self, segment: &usize) -> bool {
+        self.get(segment).is_some()
+    }
+
+    /// Number of visible segments.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// `(segment, node)` pairs in segment order.
+    pub fn iter(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        self.nodes
+            .iter()
+            .enumerate()
+            .filter(|&(_, &node)| node != Self::ABSENT)
+            .map(|(segment, &node)| (segment, node))
+    }
+
+    pub fn insert(&mut self, segment: usize, node: usize) -> Option<usize> {
+        if segment >= self.nodes.len() {
+            self.nodes.resize(segment + 1, Self::ABSENT);
+        }
+        let previous = std::mem::replace(&mut self.nodes[segment], node);
+        if previous == Self::ABSENT {
+            self.len += 1;
+            None
+        } else {
+            Some(previous)
+        }
+    }
+}
+
+impl std::ops::Index<&usize> for SegmentNodeMap {
+    type Output = usize;
+
+    fn index(&self, segment: &usize) -> &usize {
+        self.get(segment).expect("segment is not in the view graph")
+    }
+}
+
+impl FromIterator<(usize, usize)> for SegmentNodeMap {
+    fn from_iter<I: IntoIterator<Item = (usize, usize)>>(iter: I) -> Self {
+        let mut map = Self::default();
+        for (segment, node) in iter {
+            map.insert(segment, node);
+        }
+        map
+    }
+}
+
 /// The renderable graph, potentially a filtered subset of the full GFA.
 pub struct ViewGraph {
     pub nodes: Vec<NodeInfo>,
     pub edges: Vec<EdgeInfo>,
     /// Map from segment index → node index (only present nodes).
-    pub seg_to_node: AHashMap<usize, usize>,
+    pub seg_to_node: SegmentNodeMap,
     /// Connected components in display order.
     pub components: Vec<ComponentSummary>,
 }
@@ -111,11 +190,13 @@ impl ViewGraph {
             })
             .collect();
 
-        let seg_to_node: AHashMap<usize, usize> = nodes
-            .iter()
-            .enumerate()
-            .map(|(ni, node)| (node.seg_idx, ni))
-            .collect();
+        let mut seg_to_node = SegmentNodeMap {
+            nodes: vec![SegmentNodeMap::ABSENT; gfa.segments.len()],
+            len: 0,
+        };
+        for (ni, node) in nodes.iter().enumerate() {
+            seg_to_node.insert(node.seg_idx, ni);
+        }
 
         // --- Filter connections (only keep endpoints that are present) ---
         let mut edges: Vec<EdgeInfo> =
@@ -576,6 +657,31 @@ mod tests {
 
     fn names(graph: &ViewGraph) -> Vec<&str> {
         graph.nodes.iter().map(|node| node.name.as_ref()).collect()
+    }
+
+    #[test]
+    fn dense_segment_lookup_keeps_map_api() {
+        let filter = FilterParams {
+            min_length: 200,
+            ..Default::default()
+        };
+        let graph = ViewGraph::from_gfa(&test_gfa(), &filter);
+        let map = &graph.seg_to_node;
+        assert_eq!(map.len(), graph.nodes.len());
+        for (node, info) in graph.nodes.iter().enumerate() {
+            assert_eq!(map.get(&info.seg_idx), Some(&node));
+            assert_eq!(map[&info.seg_idx], node);
+        }
+        // Segments 3..=6 are shorter than 200 bp; 99 is out of range.
+        for absent in [3, 6, 99] {
+            assert_eq!(map.get(&absent), None);
+            assert!(!map.contains_key(&absent));
+        }
+        assert_eq!(map.iter().count(), map.len());
+        let empty = SegmentNodeMap::default();
+        assert!(empty.is_empty() && empty.get(&0).is_none());
+        let collected: SegmentNodeMap = [(5, 1), (2, 0)].into_iter().collect();
+        assert_eq!((collected[&2], collected[&5], collected.len()), (0, 1, 2));
     }
 
     #[test]
