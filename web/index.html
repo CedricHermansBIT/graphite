@@ -3,19 +3,106 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
   <title>Graphite Web</title>
   <style>
-    html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: #14161c; }
+    :root {
+      --bg: #14161c; --card: #181c24; --text: #c8d0dc; --weak: #929cac;
+      --accent: #70d3ff; --track: #2a303c; --error: #ff7d73; --error-bg: #2a1719;
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #fafcff; --card: #f4f7fb; --text: #282e38; --weak: #586272;
+        --accent: #106a90; --track: #dde4ee; --error: #b92323; --error-bg: #fdeeee;
+      }
+    }
+    html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: var(--bg); }
     canvas { display: block; width: 100%; height: 100%; }
-    #error { position: absolute; top: 1rem; left: 1rem; color: #fff; background: #822; padding: .75rem; display: none; font: 14px sans-serif; }
+    .overlay {
+      position: fixed; inset: 0; display: grid; place-items: center; padding: 16px;
+      font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; color: var(--text);
+      transition: opacity .25s ease;
+    }
+    .overlay.hidden { opacity: 0; pointer-events: none; }
+    .card {
+      width: min(380px, 100%); box-sizing: border-box; padding: 22px 24px;
+      background: var(--card); border: 1px solid var(--track); border-radius: 10px;
+    }
+    .card h1 { margin: 0 0 4px; font-size: 20px; }
+    .card p { margin: 0; color: var(--weak); }
+    .spinner {
+      width: 22px; height: 22px; border-radius: 50%; flex: none;
+      border: 3px solid var(--track); border-top-color: var(--accent);
+      animation: spin .9s linear infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    @media (prefers-reduced-motion: reduce) { .spinner { animation: none; } }
+    .row { display: flex; gap: 12px; align-items: center; margin-top: 16px; }
+    .bar { height: 4px; margin-top: 12px; background: var(--track); border-radius: 2px; overflow: hidden; }
+    .bar > div { height: 100%; width: 0; background: var(--accent); transition: width .15s linear; }
+    #error[hidden], #boot[hidden] { display: none; }
+    #error .card { border-color: var(--error); background: var(--error-bg); }
+    #error h1 { color: var(--error); }
+    #error-message { color: var(--text); margin-top: 8px; white-space: pre-wrap; word-break: break-word; }
+    #error button {
+      margin-top: 16px; padding: 8px 16px; font: inherit; color: var(--bg); background: var(--error);
+      border: 0; border-radius: 6px; cursor: pointer;
+    }
   </style>
 </head>
 <body>
   <input id="gfa-file" type="file" accept=".gfa,.gfa1,.gfa2,.gz" hidden>
   <canvas id="graphite"></canvas>
-  <div id="error" role="alert"></div>
+  <div id="boot" class="overlay">
+    <div class="card">
+      <h1>Graphite</h1>
+      <p>GFA assembly graph viewer</p>
+      <div class="row"><div class="spinner" aria-hidden="true"></div><span id="boot-status" role="status" aria-live="polite">Loading…</span></div>
+      <div class="bar" aria-hidden="true"><div id="boot-progress"></div></div>
+    </div>
+  </div>
+  <div id="error" class="overlay" role="alert" hidden>
+    <div class="card">
+      <h1>Graphite could not start</h1>
+      <p id="error-message"></p>
+      <p style="margin-top:10px">Graphite Web needs a recent Chrome, Edge, Firefox or Safari and a host that sends cross-origin isolation (COOP/COEP) headers.</p>
+      <button type="button" onclick="location.reload()">Reload</button>
+    </div>
+  </div>
+  <noscript><p style="color:#c8d0dc;font:14px sans-serif;padding:16px">Graphite Web requires JavaScript and WebAssembly.</p></noscript>
   <script type="module">
     import { loadGfaFromUrl } from './url-loader.mjs';
+    const boot = document.getElementById('boot');
+    const bootStatus = document.getElementById('boot-status');
+    const bootProgress = document.getElementById('boot-progress');
+    const setStage = (text, fraction) => {
+      bootStatus.textContent = text;
+      if (fraction !== undefined) bootProgress.style.width = `${Math.round(fraction * 100)}%`;
+    };
+
+    // Stream the module through a byte counter so the ~7 MB download shows
+    // progress, while keeping WebAssembly.instantiateStreaming available.
+    async function fetchWasmWithProgress(url) {
+      const response = await fetch(url);
+      if (!response.ok || !response.body) return response;
+      const total = Number(response.headers.get('Content-Length')) || 0;
+      let loaded = 0;
+      const counter = new TransformStream({
+        transform(chunk, controller) {
+          loaded += chunk.byteLength;
+          const mb = (loaded / 1e6).toFixed(1);
+          // Compressed transfers report the compressed length; cap the bar.
+          const fraction = total ? Math.min(loaded / total, 1) : undefined;
+          setStage(`Downloading viewer… ${mb} MB`, fraction === undefined ? undefined : 0.05 + fraction * 0.75);
+          controller.enqueue(chunk);
+        },
+      });
+      return new Response(response.body.pipeThrough(counter), {
+        status: response.status,
+        headers: { 'Content-Type': 'application/wasm' },
+      });
+    }
+
     async function ensureCrossOriginIsolation() {
       const reloadKey = 'graphite-coi-reload';
       if (crossOriginIsolated) {
@@ -26,6 +113,7 @@
         throw new Error('This browser cannot enable the cross-origin isolation required for WebAssembly threads.');
       }
 
+      setStage('Enabling cross-origin isolation…', 0.02);
       await navigator.serviceWorker.register('./coi-serviceworker.js');
       await navigator.serviceWorker.ready;
 
@@ -41,18 +129,24 @@
 
     try {
       await ensureCrossOriginIsolation();
+      setStage('Downloading viewer…', 0.05);
       const { default: init, initThreadPool, WebHandle } = await import('./pkg/graphite.js');
-      await init();
+      await init({ module_or_path: fetchWasmWithProgress(new URL('./pkg/graphite_bg.wasm', import.meta.url)) });
+      setStage('Starting worker threads…', 0.85);
       await initThreadPool(Math.min(navigator.hardwareConcurrency || 4, 8));
+      setStage('Starting…', 0.95);
       const app = new WebHandle();
       await app.start(document.getElementById('graphite'));
       window.graphiteApp = app;
+      bootProgress.style.width = '100%';
+      boot.classList.add('hidden');
+      setTimeout(() => { boot.hidden = true; }, 300);
       await loadGfaFromUrl(app, location.href);
     } catch (error) {
       console.error(error);
-      const message = document.getElementById('error');
-      message.textContent = `Graphite could not start: ${error}`;
-      message.style.display = 'block';
+      boot.hidden = true;
+      document.getElementById('error-message').textContent = String(error?.message || error);
+      document.getElementById('error').hidden = false;
     }
   </script>
 </body>

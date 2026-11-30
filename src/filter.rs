@@ -20,6 +20,16 @@ impl ColorMode {
             Self::ReadCount => "Read count",
         }
     }
+
+    /// Name of the per-segment value this mode colours by, for messages.
+    pub fn value_name(&self) -> &'static str {
+        match self {
+            Self::Depth => "depth / coverage",
+            Self::Length => "length",
+            Self::Uniform => "value",
+            Self::ReadCount => "read count",
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -81,6 +91,7 @@ pub struct FilterParams {
     /// Minimum sequence length to show (bp).
     pub min_length: usize,
     /// Maximum sequence length to show (bp); None = no limit.
+    #[serde(deserialize_with = "zero_as_none")]
     pub max_length: Option<usize>,
     /// Minimum depth coverage to show; None = no limit.
     pub min_depth: Option<f64>,
@@ -89,6 +100,7 @@ pub struct FilterParams {
     /// Name substring filter (case-insensitive).
     pub name_contains: String,
     /// Show only the first N components in the selected order; 0 = all.
+    /// The UI presents this as a checkbox plus a value of at least 1.
     pub top_components: usize,
     /// Metric used to order components and select the top N.
     pub component_sort: ComponentSort,
@@ -99,7 +111,17 @@ pub struct FilterParams {
     /// Minimum number of segments in a connected component.
     pub min_component_segments: usize,
     /// Maximum number of segments in a connected component; None = no limit.
+    #[serde(deserialize_with = "zero_as_none")]
     pub max_component_segments: Option<usize>,
+}
+
+/// Older builds and hand-written sessions used `0` to mean "no maximum".
+/// Load those values as disabled limits instead of hiding every segment.
+fn zero_as_none<'de, D>(deserializer: D) -> Result<Option<usize>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<usize>::deserialize(deserializer)?.filter(|&value| value > 0))
 }
 
 impl Default for FilterParams {
@@ -121,6 +143,11 @@ impl Default for FilterParams {
 }
 
 impl FilterParams {
+    /// The "show first N components" limit, if enabled.
+    pub fn top_components_limit(&self) -> Option<usize> {
+        (self.top_components > 0).then_some(self.top_components)
+    }
+
     /// Returns true if the segment should be included.
     pub fn accepts(&self, seg: &Segment) -> bool {
         if seg.length < self.min_length {
@@ -180,8 +207,8 @@ impl FilterParams {
         if !self.name_contains.is_empty() {
             parts.push(format!("name~\"{}\"", self.name_contains));
         }
-        if self.top_components > 0 {
-            parts.push(format!("top-{} components", self.top_components));
+        if let Some(top) = self.top_components_limit() {
+            parts.push(format!("top-{top} components"));
         }
         if self.component_topology != ComponentTopology::All {
             parts.push(self.component_topology.label().to_string());
@@ -200,5 +227,37 @@ impl FilterParams {
         } else {
             parts.join(", ")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_zero_limits_load_as_disabled() {
+        let legacy: FilterParams = serde_json::from_str(
+            r#"{"min_length":0,"max_length":0,"top_components":0,"max_component_segments":0}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.max_length, None);
+        assert_eq!(legacy.max_component_segments, None);
+        assert_eq!(legacy.top_components_limit(), None);
+
+        let explicit: FilterParams = serde_json::from_str(
+            r#"{"max_length":5000,"max_component_segments":null,"top_components":3}"#,
+        )
+        .unwrap();
+        assert_eq!(explicit.max_length, Some(5000));
+        assert_eq!(explicit.max_component_segments, None);
+        assert_eq!(explicit.top_components_limit(), Some(3));
+
+        // Fields missing from old sessions fall back to defaults.
+        let sparse: FilterParams = serde_json::from_str("{}").unwrap();
+        assert_eq!(sparse, FilterParams::default());
+
+        let round_trip: FilterParams =
+            serde_json::from_str(&serde_json::to_string(&explicit).unwrap()).unwrap();
+        assert_eq!(round_trip, explicit);
     }
 }

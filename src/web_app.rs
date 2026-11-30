@@ -17,7 +17,7 @@ use crate::{
     graph::ViewGraph,
     layout::{Layout, LayoutBackend, LayoutParams},
     session::{self, Session},
-    ui::DisplayOptions,
+    ui::{DisplayOptions, EmptyState, EmptyStateAction, drop_overlay, empty_state, error_state},
     visuals::configure_style,
 };
 
@@ -158,56 +158,7 @@ impl WebApp {
             let Some(file) = input_for_event.files().and_then(|files| files.item(0)) else {
                 return;
             };
-            let name = file.name();
-            let queue = queue.clone();
-            let ctx = ctx.clone();
-            let picked_mode = mode.get();
-            let size = file.size();
-            let limit = match picked_mode {
-                InputMode::Graph => gfa::MAX_WEB_GFA_BYTES,
-                InputMode::Session => session::MAX_WEB_SESSION_BYTES,
-            };
-            if !size.is_finite() || size > limit as f64 {
-                *queue.borrow_mut() = Some(Err(format!(
-                    "{name} is {:.1} MiB. The browser limit for this file type is {:.0} MiB.",
-                    size / (1024.0 * 1024.0),
-                    limit as f64 / (1024.0 * 1024.0)
-                )));
-                ctx.request_repaint();
-                input_for_event.set_value("");
-                return;
-            }
-            spawn_local(async move {
-                let result = match JsFuture::from(file.array_buffer()).await {
-                    Ok(buffer) => {
-                        let array = js_sys::Uint8Array::new(&buffer);
-                        let length = array.length() as usize;
-                        if length > limit {
-                            Err(format!(
-                                "{name} exceeds the browser {:.0} MiB limit.",
-                                limit as f64 / (1024.0 * 1024.0)
-                            ))
-                        } else {
-                            let mut bytes = Vec::new();
-                            match bytes.try_reserve_exact(length) {
-                                Ok(()) => {
-                                    bytes.resize(length, 0);
-                                    array.copy_to(&mut bytes);
-                                    Ok((picked_mode, name, bytes))
-                                }
-                                Err(_) => Err(format!(
-                                    "Not enough browser memory to open {name}; use desktop Graphite."
-                                )),
-                            }
-                        }
-                    }
-                    Err(error) => Err(format!(
-                        "Could not read {name}: {error:?}. Try desktop Graphite for large files."
-                    )),
-                };
-                *queue.borrow_mut() = Some(result);
-                ctx.request_repaint();
-            });
+            read_browser_file(file, mode.get(), queue.clone(), ctx.clone());
             input_for_event.set_value("");
         });
         input.set_onchange(Some(callback.as_ref().unchecked_ref()));
@@ -623,15 +574,78 @@ impl WebApp {
         }
     }
 
+    /// Landing and error cards shown while no graph is loaded.
+    fn start_card(&mut self, ui: &mut egui::Ui) {
+        let (open_requested, open_button, example) = match self.error_message.clone() {
+            Some(message) if !self.loading => {
+                let card = error_state(ui, self.core.display.theme, &message);
+                (card.action.is_some(), card.open_button, false)
+            }
+            _ => {
+                let status = if self.loading || self.pending_session.is_some() {
+                    self.core.status_msg.as_str()
+                } else {
+                    ""
+                };
+                let card = empty_state(
+                    ui,
+                    &EmptyState {
+                        recent_files: &[],
+                        web: true,
+                        busy: self.loading,
+                        status,
+                    },
+                );
+                (
+                    card.action == Some(EmptyStateAction::File),
+                    card.open_button,
+                    card.action == Some(EmptyStateAction::Example),
+                )
+            }
+        };
+        if let Some(rect) = open_button {
+            self.file_targets
+                .borrow_mut()
+                .push((rect, InputMode::Graph));
+        }
+        if open_requested && !self.file_pointer_opened.replace(false) {
+            self.pick_file(InputMode::Graph);
+        }
+        if example {
+            self.start_load(
+                "example.gfa".into(),
+                include_bytes!("../examples/example.gfa").to_vec(),
+            );
+        }
+    }
+
+    /// Files dropped on the page use the same reader as the file picker.
+    fn accept_dropped_file(&self, ctx: &Context) {
+        let dropped = ctx.input(|input| {
+            input
+                .raw
+                .dropped_files
+                .first()
+                .and_then(|file| file.web_file().cloned())
+        });
+        if let Some(file) = dropped {
+            let name = file.name().to_ascii_lowercase();
+            let mode = if name.ends_with(".json") || name.ends_with(".graphite") {
+                InputMode::Session
+            } else {
+                InputMode::Graph
+            };
+            read_browser_file(file, mode, self.incoming.clone(), ctx.clone());
+        }
+    }
+
     fn canvas(&mut self, root: &mut egui::Ui) {
         let ctx = root.ctx().clone();
         CentralPanel::default()
             .frame(egui::Frame::new().fill(self.core.display.theme.canvas_background()))
             .show(root, |ui| {
                 if self.gfa.is_none() {
-                    ui.centered_and_justified(|ui| {
-                        ui.label("Open a GFA file via File → Open GFA…");
-                    });
+                    self.start_card(ui);
                     return;
                 }
                 let response =
@@ -681,6 +695,7 @@ impl eframe::App for WebApp {
     fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = root.ctx().clone();
         self.poll_load();
+        self.accept_dropped_file(&ctx);
         let incoming = self.incoming.borrow_mut().take();
         if let Some(result) = incoming {
             match result {
@@ -723,7 +738,11 @@ impl eframe::App for WebApp {
         self.left_panel(root);
         self.right_panel(root);
         self.canvas(root);
-        if let Some(message) = self.error_message.clone() {
+        drop_overlay(&ctx, self.core.display.theme);
+        // Without a graph, the canvas card shows the error instead.
+        if self.gfa.is_some()
+            && let Some(message) = self.error_message.clone()
+        {
             egui::Window::new("Graphite Web input error")
                 .collapsible(false)
                 .show(&ctx, |ui| {
@@ -759,6 +778,57 @@ impl eframe::App for WebApp {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
     }
+}
+
+/// Read a browser `File` into the incoming queue, enforcing the size limit for
+/// its input type before any bytes are copied into WebAssembly memory.
+fn read_browser_file(file: web_sys::File, mode: InputMode, queue: Incoming, ctx: Context) {
+    let name = file.name();
+    let size = file.size();
+    let limit = match mode {
+        InputMode::Graph => gfa::MAX_WEB_GFA_BYTES,
+        InputMode::Session => session::MAX_WEB_SESSION_BYTES,
+    };
+    if !size.is_finite() || size > limit as f64 {
+        *queue.borrow_mut() = Some(Err(format!(
+            "{name} is {:.1} MiB. The browser limit for this file type is {:.0} MiB.",
+            size / (1024.0 * 1024.0),
+            limit as f64 / (1024.0 * 1024.0)
+        )));
+        ctx.request_repaint();
+        return;
+    }
+    spawn_local(async move {
+        let result = match JsFuture::from(file.array_buffer()).await {
+            Ok(buffer) => {
+                let array = js_sys::Uint8Array::new(&buffer);
+                let length = array.length() as usize;
+                if length > limit {
+                    Err(format!(
+                        "{name} exceeds the browser {:.0} MiB limit.",
+                        limit as f64 / (1024.0 * 1024.0)
+                    ))
+                } else {
+                    let mut bytes = Vec::new();
+                    match bytes.try_reserve_exact(length) {
+                        Ok(()) => {
+                            bytes.resize(length, 0);
+                            array.copy_to(&mut bytes);
+                            Ok((mode, name, bytes))
+                        }
+                        Err(_) => Err(format!(
+                            "Not enough browser memory to open {name}; use desktop Graphite."
+                        )),
+                    }
+                }
+            }
+            Err(error) => Err(format!(
+                "Could not read {name}: {error:?}. Try desktop Graphite for large files."
+            )),
+        };
+        *queue.borrow_mut() = Some(result);
+        ctx.request_repaint();
+    });
 }
 
 fn download(name: &str, mime: &str, bytes: &[u8]) -> Result<(), JsValue> {

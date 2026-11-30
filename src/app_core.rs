@@ -7,7 +7,7 @@
 use web_time::{Duration, Instant};
 
 use egui::containers::panel::Panel;
-use egui::{Color32, Context, Key, Pos2, Rect, Response, Vec2};
+use egui::{Color32, Context, Key, Modifiers, Pos2, Rect, Response, Vec2};
 
 use crate::{
     export::{AssemblyStats, FigureOptions, copy_sequence_to_clipboard},
@@ -19,10 +19,11 @@ use crate::{
     render::{
         RenderCache, RenderParams, draw_gfa_overlays, draw_graph, draw_graph_cached, hit_test_node,
     },
-    selection::Selection,
+    selection::{Selection, SelectionSummary, SelectionSummaryCache},
     ui::{
-        DisplayOptions, OverlayAction, OverlayOptions, ThemePreset, component_table, display_panel,
-        filter_panel, overlays_panel, selection_panel, stats_panel,
+        ComponentTableState, DisplayOptions, LegendInfo, OverlayAction, OverlayOptions,
+        ThemePreset, component_table, display_panel, filter_panel, overlays_panel, panel_block,
+        selection_panel, stats_panel, status_color,
     },
     visuals::{configure_style, draw_minimap},
 };
@@ -43,43 +44,107 @@ pub(crate) enum OutputKind {
     Session,
 }
 
-#[derive(Default)]
+/// Colour-scale ranges fitted to the visible graph.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct ColorRanges {
+    /// `None` when no visible segment has a depth value.
     pub(crate) depth: Option<(f32, f32)>,
+    /// `None` when no visible segment has a read count.
     pub(crate) read_count: Option<(f32, f32)>,
     pub(crate) length: Option<(f32, f32)>,
+    /// Visible segments, and those lacking a depth or read count.
+    pub(crate) nodes: usize,
+    pub(crate) missing_depth: usize,
+    pub(crate) missing_read_count: usize,
 }
+
+/// Lower and upper quantiles used for auto-fitted colour scales.
+pub(crate) const COLOR_RANGE_QUANTILES: (f32, f32) = (0.02, 0.98);
 
 impl ColorRanges {
     pub(crate) fn from_graph(graph: &ViewGraph) -> Self {
-        fn range(values: impl Iterator<Item = f32>) -> Option<(f32, f32)> {
-            let (lo, hi) = values
-                .filter(|v| v.is_finite())
-                .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), value| {
-                    (lo.min(value), hi.max(value))
-                });
-            lo.is_finite()
-                .then_some((lo, if hi > lo { hi } else { lo + 1.0 }))
+        let mut depth = Vec::new();
+        let mut read_count = Vec::new();
+        let mut length = Vec::with_capacity(graph.nodes.len());
+        for node in &graph.nodes {
+            if let Some(value) = node.depth {
+                depth.push(value as f32);
+            }
+            if let Some(value) = node.read_count {
+                read_count.push(value as f32);
+            }
+            length.push(node.length as f32);
         }
-
         Self {
-            depth: range(
-                graph
-                    .nodes
-                    .iter()
-                    .filter_map(|node| node.depth)
-                    .map(|v| v as f32),
-            ),
-            read_count: range(
-                graph
-                    .nodes
-                    .iter()
-                    .filter_map(|node| node.read_count)
-                    .map(|v| v as f32),
-            ),
-            length: range(graph.nodes.iter().map(|node| node.length as f32)),
+            missing_depth: graph.nodes.len() - depth.len(),
+            missing_read_count: graph.nodes.len() - read_count.len(),
+            nodes: graph.nodes.len(),
+            depth: robust_log_range(depth),
+            read_count: robust_log_range(read_count),
+            length: robust_log_range(length),
         }
     }
+}
+
+/// A colour range that ignores outliers: the 2nd–98th percentile of the
+/// values, interpolated in log space because the colour maps are logarithmic.
+/// Non-positive values cannot be placed on a log scale; they are excluded from
+/// the percentiles and render at the low end. Returns `None` without values.
+pub(crate) fn robust_log_range(mut values: Vec<f32>) -> Option<(f32, f32)> {
+    values.retain(|value| value.is_finite());
+    if values.is_empty() {
+        return None;
+    }
+    let mut logs: Vec<f32> = values
+        .iter()
+        .filter(|&&value| value > 0.0)
+        .map(|value| value.ln())
+        .collect();
+    if logs.is_empty() {
+        return Some((0.0, 1.0));
+    }
+    let lo = quantile(&mut logs, COLOR_RANGE_QUANTILES.0).exp();
+    let hi = quantile(&mut logs, COLOR_RANGE_QUANTILES.1).exp();
+    if hi > lo * 1.0001 {
+        return Some((lo, hi));
+    }
+    // Nearly constant data: fall back to the full positive range.
+    let (min, max) = logs
+        .iter()
+        .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &value| {
+            (lo.min(value), hi.max(value))
+        });
+    let (min, max) = (min.exp(), max.exp());
+    Some(if max > min * 1.0001 {
+        (min, max)
+    } else {
+        (min, min + 1.0)
+    })
+}
+
+/// Linear-interpolated quantile; reorders `values`.
+fn quantile(values: &mut [f32], q: f32) -> f32 {
+    let position = q.clamp(0.0, 1.0) * (values.len() - 1) as f32;
+    let index = position.floor() as usize;
+    let fraction = position - index as f32;
+    let (_, &mut lower, upper) = values.select_nth_unstable_by(index, f32::total_cmp);
+    if fraction <= 0.0 || upper.is_empty() {
+        return lower;
+    }
+    let next = upper.iter().copied().fold(f32::INFINITY, f32::min);
+    lower + (next - lower) * fraction
+}
+
+/// Wheel-forward (positive egui scroll delta) zooms in, as in map viewers and
+/// Bandage; `invert` swaps the direction.
+pub(crate) fn scroll_zoom_factor(scroll_y: f32, invert: bool) -> f32 {
+    let direction = if invert { -1.0 } else { 1.0 };
+    (scroll_y * 0.001 * direction).exp()
+}
+
+/// Shift and Ctrl/Cmd extend the selection for clicks and rubber bands.
+pub(crate) fn is_additive_selection(modifiers: Modifiers) -> bool {
+    modifiers.shift || modifiers.command || modifiers.ctrl
 }
 
 pub(crate) struct OverlayResolution {
@@ -150,6 +215,10 @@ pub(crate) struct AppCore {
     pub(crate) grabbed_phys: Option<usize>,
     pub(crate) grab_offset: [f32; 2],
     pub(crate) grab_world: Option<[f32; 2]>,
+    /// Both side panels hidden for a full-width canvas (View menu, `H`).
+    pub(crate) side_panels_hidden: bool,
+    pub(crate) selection_summary: SelectionSummaryCache,
+    pub(crate) component_table: ComponentTableState,
 }
 
 impl AppCore {
@@ -188,6 +257,9 @@ impl AppCore {
             grabbed_phys: None,
             grab_offset: [0.0; 2],
             grab_world: None,
+            side_panels_hidden: false,
+            selection_summary: SelectionSummaryCache::default(),
+            component_table: ComponentTableState::default(),
         }
     }
 
@@ -218,20 +290,24 @@ impl AppCore {
         redo
     }
 
+    /// Summary of the current selection, recomputed only when it changes.
+    pub(crate) fn selection_summary(
+        &mut self,
+        gfa: &GfaGraph,
+        view: &ViewGraph,
+    ) -> SelectionSummary {
+        self.selection_summary.get(&self.selection, gfa, view)
+    }
+
     pub(crate) fn fasta_export_state(
-        &self,
+        &mut self,
         gfa: Option<&GfaGraph>,
         view: Option<&ViewGraph>,
     ) -> (bool, &'static str) {
         let (Some(gfa), Some(view)) = (gfa, view) else {
             return (false, "Load a graph and select one or more segments first.");
         };
-        let has_selected_sequence = self.selection.nodes.iter().any(|&node_index| {
-            view.nodes
-                .get(node_index)
-                .and_then(|node| gfa.segments.get(node.seg_idx))
-                .is_some_and(|segment| !segment.seq_range.is_empty())
-        });
+        let has_selected_sequence = self.selection_summary(gfa, view).sequence_count > 0;
         let reason = if self.selection.is_empty() {
             "Select one or more segments before exporting FASTA."
         } else if gfa.sequence_segment_count == 0 {
@@ -315,11 +391,26 @@ impl AppCore {
     pub(crate) fn view_menu(&mut self, ui: &mut egui::Ui) -> bool {
         let mut fit = false;
         ui.menu_button("View", |ui| {
-            ui.checkbox(&mut self.show_filter_panel, "Filter panel");
-            ui.checkbox(&mut self.show_display_panel, "Display panel");
-            ui.checkbox(&mut self.show_overlay_panel, "GFA overlay panel");
-            ui.checkbox(&mut self.show_stats_panel, "Stats panel");
-            ui.checkbox(&mut self.show_selection_panel, "Selection panel");
+            if ui
+                .button(if self.side_panels_hidden {
+                    "Show side panels  H"
+                } else {
+                    "Hide side panels  H"
+                })
+                .on_hover_text("Toggle both side panels for a full-width canvas.")
+                .clicked()
+            {
+                self.toggle_side_panels();
+                ui.close();
+            }
+            ui.separator();
+            ui.add_enabled_ui(!self.side_panels_hidden, |ui| {
+                ui.checkbox(&mut self.show_display_panel, "Appearance");
+                ui.checkbox(&mut self.show_filter_panel, "Filters");
+                ui.checkbox(&mut self.show_overlay_panel, "GFA overlays");
+                ui.checkbox(&mut self.show_stats_panel, "Assembly statistics");
+                ui.checkbox(&mut self.show_selection_panel, "Components & selection");
+            });
             ui.separator();
             if ui.button("Reset view").clicked() {
                 self.zoom = 1.0;
@@ -355,8 +446,23 @@ impl AppCore {
         });
     }
 
+    pub(crate) fn toggle_side_panels(&mut self) {
+        self.side_panels_hidden = !self.side_panels_hidden;
+        self.status_msg = if self.side_panels_hidden {
+            "Side panels hidden. Press H or use View → Show side panels to bring them back."
+        } else {
+            "Side panels shown."
+        }
+        .into();
+    }
+
     pub(crate) fn settings_menu(&mut self, ui: &mut egui::Ui, ctx: &Context) {
         ui.menu_button("Settings", |ui| {
+            ui.checkbox(&mut self.display.invert_scroll_zoom, "Invert scroll zoom")
+                .on_hover_text(
+                    "By default, scrolling the wheel forward zooms in. Enable this to zoom out instead.",
+                );
+            ui.separator();
             ui.checkbox(
                 &mut self.strict_parsing,
                 "Reject graphs with parser warnings",
@@ -418,9 +524,15 @@ impl AppCore {
         due
     }
 
-    pub(crate) fn shortcut_actions(&self, ctx: &Context) -> ShortcutActions {
+    pub(crate) fn shortcut_actions(&mut self, ctx: &Context) -> ShortcutActions {
         if ctx.text_edit_focused() {
             return ShortcutActions::default();
+        }
+
+        if ctx.input(|input| {
+            !input.modifiers.command && !input.modifiers.alt && input.key_pressed(Key::H)
+        }) {
+            self.toggle_side_panels();
         }
 
         ctx.input(|input| ShortcutActions {
@@ -468,12 +580,13 @@ impl AppCore {
             actions.fit = true;
         }
 
+        let status = status_color(&self.status_msg, self.display.theme, ui.visuals());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.label(
-                egui::RichText::new(&self.status_msg)
-                    .small()
-                    .color(Color32::GRAY),
-            );
+            ui.add(
+                egui::Label::new(egui::RichText::new(&self.status_msg).small().color(status))
+                    .truncate(),
+            )
+            .on_hover_text(&self.status_msg);
         });
 
         actions
@@ -487,6 +600,9 @@ impl AppCore {
         stats: Option<&AssemblyStats>,
         filter_enabled: bool,
     ) -> Option<OverlayAction> {
+        if self.side_panels_hidden {
+            return None;
+        }
         let ctx = root.ctx().clone();
         let mut action = None;
         Panel::left("left_panel")
@@ -510,7 +626,7 @@ impl AppCore {
         gfa: Option<&GfaGraph>,
         view: Option<&ViewGraph>,
     ) -> RightPanelActions {
-        if !self.show_selection_panel {
+        if !self.show_selection_panel || self.side_panels_hidden {
             return RightPanelActions::default();
         }
 
@@ -541,8 +657,7 @@ impl AppCore {
         }
 
         if let Some(nodes) = actions.focus_nodes.take() {
-            self.selection.clear();
-            self.selection.nodes.extend(nodes.iter().copied());
+            self.selection.set_nodes(nodes.iter().copied());
             self.pending_focus_nodes = Some(nodes);
             self.status_msg = format!("Focused {}-segment component.", self.selection.node_count());
         }
@@ -558,19 +673,17 @@ impl AppCore {
         filter_enabled: bool,
     ) -> Option<OverlayAction> {
         let mut overlay_action = None;
-        if self.show_filter_panel {
-            let changed = ui
-                .add_enabled_ui(filter_enabled, |ui| filter_panel(ui, &mut self.filter))
-                .inner;
-            if changed {
-                self.pending_rebuild = Some(Instant::now());
-            }
-            ui.separator();
-        }
-
         if self.show_display_panel {
             let previous_theme = self.display.theme;
-            if display_panel(ui, &mut self.display) {
+            let legend = self.legend_info();
+            let changed = panel_block(
+                ui,
+                "appearance",
+                "Appearance",
+                "Color, labels and density of the graph.",
+                |ui| display_panel(ui, &mut self.display, &legend),
+            );
+            if changed == Some(true) {
                 if self.display.theme != previous_theme {
                     configure_style(ctx, self.display.theme);
                 }
@@ -579,22 +692,52 @@ impl AppCore {
             ui.separator();
         }
 
+        if self.show_filter_panel {
+            let changed = panel_block(
+                ui,
+                "filters",
+                "Filters",
+                "Choose which segments and components are shown.",
+                |ui| {
+                    ui.add_enabled_ui(filter_enabled, |ui| filter_panel(ui, &mut self.filter))
+                        .inner
+                },
+            );
+            if changed == Some(true) {
+                self.pending_rebuild = Some(Instant::now());
+            }
+            ui.separator();
+        }
+
         if self.show_overlay_panel
             && let Some(gfa) = gfa
             && (!gfa.paths.is_empty() || !gfa.walks.is_empty() || !gfa.containments.is_empty())
         {
-            let (changed, action) = overlays_panel(ui, gfa, &mut self.overlays);
-            if changed {
-                ctx.request_repaint();
+            if let Some((changed, action)) = panel_block(
+                ui,
+                "overlays",
+                "GFA overlays",
+                "Highlight paths, haplotype walks and containment relationships.",
+                |ui| overlays_panel(ui, gfa, &mut self.overlays),
+            ) {
+                if changed {
+                    ctx.request_repaint();
+                }
+                overlay_action = action;
             }
-            overlay_action = action;
             ui.separator();
         }
 
         if self.show_stats_panel
             && let (Some(stats), Some(view)) = (stats, view)
         {
-            stats_panel(ui, stats, view);
+            panel_block(
+                ui,
+                "assembly",
+                "Assembly",
+                "Summary statistics for the loaded graph.",
+                |ui| stats_panel(ui, stats, view),
+            );
             ui.separator();
         }
 
@@ -609,26 +752,47 @@ impl AppCore {
     ) -> RightPanelActions {
         let mut actions = RightPanelActions::default();
         if let (Some(gfa), Some(view)) = (gfa, view) {
-            actions.focus_nodes = component_table(
+            actions.focus_nodes = panel_block(
                 ui,
-                &view.components,
-                &mut self.component_query,
-                &mut self.component_page,
-            );
-            ui.add_space(10.0);
+                "components",
+                "Components",
+                "Browse connected components of the visible graph.",
+                |ui| {
+                    component_table(
+                        ui,
+                        &view.components,
+                        &mut self.component_query,
+                        &mut self.component_page,
+                        &mut self.component_table,
+                    )
+                },
+            )
+            .flatten();
             ui.separator();
-            ui.add_space(8.0);
-            selection_panel(
+            let summary = self.selection_summary(gfa, view);
+            panel_block(
                 ui,
-                &self.selection,
-                gfa,
-                view,
-                &mut actions.copy_sequence,
-                &mut actions.export_fasta,
-                &mut actions.select_component,
+                "selection",
+                "Selection",
+                "Inspect and export selected segments.",
+                |ui| {
+                    selection_panel(
+                        ui,
+                        &self.selection,
+                        &summary,
+                        gfa,
+                        view,
+                        &mut actions.copy_sequence,
+                        &mut actions.export_fasta,
+                        &mut actions.select_component,
+                    )
+                },
             );
         } else {
-            ui.label("No file loaded.");
+            ui.label(
+                egui::RichText::new("Open a graph to browse its components and selection.")
+                    .color(ui.visuals().weak_text_color()),
+            );
         }
         actions
     }
@@ -656,35 +820,82 @@ impl AppCore {
     pub(crate) fn restore_session_ui(&mut self, session: &crate::session::Session) {
         self.display = session.display.clone();
         self.overlays = session.overlays.clone();
-        self.selection.clear();
-        self.selection
-            .nodes
-            .extend(session.selection.iter().copied());
+        self.selection.set_nodes(session.selection.iter().copied());
         self.zoom = session.zoom;
         self.pan = Vec2::new(session.pan[0], session.pan[1]);
         self.pending_fit = false;
     }
 
-    pub(crate) fn render_params(&self) -> RenderParams {
-        let mut min_depth = self.display.min_depth_color;
-        let mut max_depth = self.display.max_depth_color;
-        if self.display.auto_color_scale {
-            let range = match self.display.color_mode {
-                ColorMode::Depth => self.color_ranges.depth,
-                ColorMode::ReadCount => self.color_ranges.read_count,
-                _ => None,
-            };
-            if let Some((lo, hi)) = range {
-                min_depth = lo;
-                max_depth = hi;
+    /// The colour mode actually rendered. A mode whose values are absent from
+    /// the visible graph renders as Uniform; the stored preference is kept.
+    pub(crate) fn effective_color_mode(&self) -> ColorMode {
+        let ranges = &self.color_ranges;
+        match &self.display.color_mode {
+            ColorMode::Depth if ranges.nodes > 0 && ranges.depth.is_none() => ColorMode::Uniform,
+            ColorMode::ReadCount if ranges.nodes > 0 && ranges.read_count.is_none() => {
+                ColorMode::Uniform
             }
+            mode => mode.clone(),
         }
+    }
+
+    /// Range of the depth/read-count colour scale and whether it was fitted.
+    fn value_color_range(&self, mode: &ColorMode) -> ((f32, f32), bool) {
+        let fitted = match mode {
+            ColorMode::Depth => self.color_ranges.depth,
+            ColorMode::ReadCount => self.color_ranges.read_count,
+            _ => None,
+        };
+        match fitted {
+            Some(range) if self.display.auto_color_scale => (range, true),
+            _ => (
+                (self.display.min_depth_color, self.display.max_depth_color),
+                false,
+            ),
+        }
+    }
+
+    /// Legend content derived from [`Self::render_params`].
+    pub(crate) fn legend_info(&self) -> LegendInfo {
+        let params = self.render_params();
+        let mode = params.color_mode.clone();
+        let (range, fitted, missing_values) = match mode {
+            ColorMode::Depth => (
+                (params.min_depth_color, params.max_depth_color),
+                self.value_color_range(&mode).1,
+                self.color_ranges.missing_depth,
+            ),
+            ColorMode::ReadCount => (
+                (params.min_depth_color, params.max_depth_color),
+                self.value_color_range(&mode).1,
+                self.color_ranges.missing_read_count,
+            ),
+            ColorMode::Length => (
+                (params.min_length_color, params.max_length_color),
+                self.color_ranges.length.is_some(),
+                0,
+            ),
+            ColorMode::Uniform => ((0.0, 1.0), false, 0),
+        };
+        LegendInfo {
+            unavailable: (mode != self.display.color_mode).then(|| self.display.color_mode.clone()),
+            mode,
+            range,
+            fitted,
+            missing_values,
+            missing_color: params.missing_color,
+        }
+    }
+
+    pub(crate) fn render_params(&self) -> RenderParams {
+        let color_mode = self.effective_color_mode();
+        let ((min_depth, max_depth), _) = self.value_color_range(&color_mode);
         let (min_length, max_length) = self.color_ranges.length.unwrap_or((1.0, 100_000.0));
 
         RenderParams {
             zoom: self.zoom,
             pan: self.pan,
-            color_mode: self.display.color_mode.clone(),
+            color_mode,
             show_labels: self.display.show_labels,
             edge_opacity: self.display.edge_opacity,
             edge_visible_min_zoom: 0.0,
@@ -882,7 +1093,7 @@ impl AppCore {
                 if was_zoomed && !was_scrolled {
                     self.zoom = (self.zoom * delta_zoom).clamp(0.00001, 1000.0);
                 } else if was_scrolled {
-                    let factor = (scroll * -0.001).exp();
+                    let factor = scroll_zoom_factor(scroll, self.display.invert_scroll_zoom);
                     self.zoom = (self.zoom * factor).clamp(0.00001, 1000.0);
                 }
 
@@ -938,7 +1149,7 @@ impl AppCore {
 
         if response.clicked() {
             let click_pos = response.interact_pointer_pos().unwrap_or_default();
-            let add = ctx.input(|input| input.modifiers.shift);
+            let add = ctx.input(|input| is_additive_selection(input.modifiers));
             let render_params = self.render_params();
             if let Some(node_index) =
                 hit_test_node(click_pos, viewport, view, layout, &render_params)
@@ -966,7 +1177,7 @@ impl AppCore {
                     self.zoom,
                     self.pan,
                     viewport.center(),
-                    ctx.input(|input| input.modifiers.shift),
+                    ctx.input(|input| is_additive_selection(input.modifiers)),
                 );
             }
         }
@@ -1176,10 +1387,7 @@ impl AppCore {
                 if resolution.total_steps == 1 { "" } else { "s" },
             );
         } else {
-            self.selection.clear();
-            self.selection
-                .nodes
-                .extend(resolution.nodes.iter().copied());
+            self.selection.set_nodes(resolution.nodes.iter().copied());
             self.status_msg = format!(
                 "Selected {} visible segment{} from {} ({} step{}).",
                 resolution.nodes.len(),
@@ -1342,15 +1550,10 @@ impl AppCore {
     }
 
     pub(crate) fn select_all(&mut self, view: &ViewGraph) {
-        self.selection.clear();
-        self.selection.nodes.extend(0..view.nodes.len());
+        self.selection.select_all(view.nodes.len());
     }
 
     pub(crate) fn invert_selection(&mut self, view: &ViewGraph) {
-        let old = self.selection.nodes.clone();
-        self.selection.clear();
-        self.selection
-            .nodes
-            .extend((0..view.nodes.len()).filter(|index| !old.contains(index)));
+        self.selection.invert(view.nodes.len());
     }
 }

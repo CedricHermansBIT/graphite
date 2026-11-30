@@ -113,26 +113,7 @@ impl GfaApp {
             }
         });
         if ui.button("Open example graph…").clicked() {
-            if let Some(path) = rfd::FileDialog::new()
-                .set_file_name("graphite-example.gfa")
-                .add_filter("GFA", &["gfa"])
-                .save_file()
-            {
-                let result = self
-                    .source_path
-                    .as_ref()
-                    .map_or(Ok(()), |input| {
-                        crate::session::ensure_distinct_output(&path, input)
-                    })
-                    .and_then(|()| {
-                        std::fs::write(&path, include_bytes!("../../examples/example.gfa"))
-                            .map_err(Into::into)
-                    });
-                match result {
-                    Ok(()) => self.start_load(path),
-                    Err(error) => self.core.status_msg = format!("Cannot save example: {error}"),
-                }
-            }
+            self.open_example_graph();
             ui.close();
         }
         ui.separator();
@@ -165,6 +146,41 @@ impl GfaApp {
         {
             self.cancel_load();
             ui.close();
+        }
+    }
+
+    pub(super) fn open_gfa_dialog(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("GFA (plain or gzip)", &["gfa", "gfa1", "gfa2", "gz"])
+            .add_filter("Graphite session", &["json", "graphite"])
+            .pick_file()
+        {
+            self.start_load(path);
+        }
+    }
+
+    /// Native loading memory-maps a real file, so the bundled example is
+    /// first saved where the user chooses.
+    pub(super) fn open_example_graph(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_file_name("graphite-example.gfa")
+            .add_filter("GFA", &["gfa"])
+            .save_file()
+        {
+            let result = self
+                .source_path
+                .as_ref()
+                .map_or(Ok(()), |input| {
+                    crate::session::ensure_distinct_output(&path, input)
+                })
+                .and_then(|()| {
+                    std::fs::write(&path, include_bytes!("../../examples/example.gfa"))
+                        .map_err(Into::into)
+                });
+            match result {
+                Ok(()) => self.start_load(path),
+                Err(error) => self.core.status_msg = format!("Cannot save example: {error}"),
+            }
         }
     }
 

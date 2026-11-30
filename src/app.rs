@@ -14,7 +14,9 @@ use crate::graph::ViewGraph;
 use crate::layout::{Layout, LayoutBackend, LayoutRunner};
 use crate::session::{Preferences, Session};
 use crate::tasks::{LoadJob, LoadRequest, PreparedGraph};
-use crate::ui::DisplayOptions;
+use crate::ui::{
+    DisplayOptions, EmptyState, EmptyStateAction, drop_overlay, empty_state, error_state,
+};
 use crate::visuals::configure_style;
 
 #[cfg(test)]
@@ -261,12 +263,7 @@ impl GfaApp {
             egui::MenuBar::new().ui(ui, |ui| {
                 ui.menu_button("File", |ui| {
                     if ui.button("Open GFA…").clicked() {
-                        if let Some(path) = rfd::FileDialog::new()
-                            .add_filter("GFA (plain or gzip)", &["gfa", "gfa1", "gfa2", "gz"])
-                            .pick_file()
-                        {
-                            self.start_load(path);
-                        }
+                        self.open_gfa_dialog();
                         ui.close();
                     }
                     self.file_workflow_menu(ui);
@@ -403,9 +400,28 @@ impl GfaApp {
             .show(root_ui, |ui| {
                 match &self.load_state {
                     LoadState::Empty => {
-                        ui.centered_and_justified(|ui| {
-                            ui.label("Open a GFA file via File → Open GFA…");
-                        });
+                        let action = empty_state(
+                            ui,
+                            &EmptyState {
+                                recent_files: &self.preferences.recent_files,
+                                web: false,
+                                busy: false,
+                                status: "",
+                            },
+                        )
+                        .action;
+                        match action {
+                            Some(EmptyStateAction::File) => self.open_gfa_dialog(),
+                            Some(EmptyStateAction::Example) => self.open_example_graph(),
+                            Some(EmptyStateAction::Recent(index)) => {
+                                if let Some(path) =
+                                    self.preferences.recent_files.get(index).cloned()
+                                {
+                                    self.start_load(path);
+                                }
+                            }
+                            None => {}
+                        }
                         return;
                     }
                     LoadState::Loading(job) => {
@@ -422,9 +438,12 @@ impl GfaApp {
                         return;
                     }
                     LoadState::Error(msg) => {
-                        ui.centered_and_justified(|ui| {
-                            ui.colored_label(self.core.display.theme.error_color(), msg);
-                        });
+                        if error_state(ui, self.core.display.theme, msg)
+                            .action
+                            .is_some()
+                        {
+                            self.open_gfa_dialog();
+                        }
                         return;
                     }
                     LoadState::Loaded { .. } => {}
@@ -525,6 +544,7 @@ impl eframe::App for GfaApp {
             _ => None,
         };
         self.core.diagnostics_window(&ctx, gfa);
+        drop_overlay(&ctx, self.core.display.theme);
 
         // Re-render while layout is running.
         if let LoadState::Loaded {
