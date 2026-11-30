@@ -1,164 +1,402 @@
 //! Rendering: draws the assembly graph onto an egui canvas.
 //!
-//! Level-of-detail (LOD) strategy:
-//!  - zoom < 0.3: draw dots only (no labels, simplified edges).
-//!  - zoom 0.3–1.0: draw rectangles with colour; edges as lines.
-//!  - zoom > 1.0: full detail with labels.
+//! Per frame the renderer asks a spatial index for the segments and links that
+//! intersect the viewport (O(visible), not O(graph)), then appends their
+//! geometry to a few anti-aliased meshes:
+//!  - links: lines whose width grows with zoom; jump links are dashed;
+//!  - segments: a darker rim under the fill, mitred joins, Catmull–Rom
+//!    smoothing when zoomed in, and a pointed strand arrow at the end;
+//!  - segments smaller than a few pixels: one dot per 3×3-pixel cell.
+//!
+//! Labels are placed greedily (selected > hovered > longest on screen) on a
+//! screen-space occupancy grid, so they never overlap.
 
-use egui::{Color32, FontId, Painter, Pos2, Rect, Stroke, Vec2};
-use std::borrow::Cow;
+mod colormap;
+mod geometry;
+mod labels;
+mod overlay;
+mod spatial;
+
+#[cfg(test)]
+mod canvas_bench;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use egui::{Color32, FontId, Painter, Pos2, Rect, Stroke, Vec2, vec2};
+use rayon::prelude::*;
+use web_time::Instant;
+
+pub(crate) use colormap::{depth_color_on, length_color_on};
+use geometry::{MeshBuilder, smooth_into, split_arrow};
+pub(crate) use labels::{LabelPlacer, MAX_LABEL_CHARS, truncate_label};
+use overlay::{CONTAINMENT_COLOR, OverlayCache, PATH_COLOR, WALK_COLOR, step_points};
+use spatial::{Bounds, EMPTY_BOUNDS, LooseGrid, intersects, is_finite, union};
 
 use crate::filter::ColorMode;
-use crate::gfa::{GfaGraph, PathConnection, Strand};
-use crate::graph::{EdgeKind, NodeInfo, ViewGraph};
+use crate::gfa::{GfaGraph, Strand};
+use crate::graph::{EdgeInfo, EdgeKind, NodeInfo, ViewGraph};
 use crate::layout::Layout;
 use crate::selection::Selection;
 
-/// Geometry derived from a settled layout and reused while only pan/zoom changes.
-/// The application discards it whenever layout positions change.
+static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn next_generation() -> u64 {
+    NEXT_GENERATION.fetch_add(1, Ordering::Relaxed)
+}
+
+fn points_bounds(points: &[[f32; 2]]) -> Bounds {
+    let mut bounds = EMPTY_BOUNDS;
+    for point in points {
+        bounds = [
+            bounds[0].min(point[0]),
+            bounds[1].min(point[1]),
+            bounds[2].max(point[0]),
+            bounds[3].max(point[1]),
+        ];
+    }
+    bounds
+}
+
+fn edge_endpoints(layout: &Layout, edge: &EdgeInfo) -> Option<([f32; 2], [f32; 2])> {
+    if edge.from >= layout.num_nodes() || edge.to >= layout.num_nodes() {
+        return None;
+    }
+    // Forward exits from the last physics point, reverse from the first.
+    let from = match edge.from_strand {
+        Strand::Forward => layout.end(edge.from),
+        Strand::Reverse => layout.start(edge.from),
+    };
+    let to = match edge.to_strand {
+        Strand::Forward => layout.start(edge.to),
+        Strand::Reverse => layout.end(edge.to),
+    };
+    Some((from, to))
+}
+
+fn edge_bounds(layout: &Layout, edge: &EdgeInfo) -> Bounds {
+    edge_endpoints(layout, edge).map_or([f32::NAN; 4], |(a, b)| {
+        [
+            a[0].min(b[0]),
+            a[1].min(b[1]),
+            a[0].max(b[0]),
+            a[1].max(b[1]),
+        ]
+    })
+}
+
+/// Geometry derived from layout positions and reused while only pan/zoom
+/// changes. While a component is dragged, only its segments and links are
+/// updated (see [`RenderCache::update_nodes`]).
 pub struct RenderCache {
     pub revision: usize,
-    node_bounds: Vec<([f32; 2], [f32; 2])>,
-    world_bounds: ([f32; 2], [f32; 2]),
-    overview_nodes: Vec<usize>,
-    edge_endpoints: Vec<([f32; 2], [f32; 2])>,
-    /// Longest edges first, so subpixel edges can be skipped without scanning.
-    edges_by_span: Vec<(f32, usize)>,
+    node_count: usize,
+    edge_count: usize,
+    point_count: usize,
+    node_bounds: Vec<Bounds>,
+    edge_bounds: Vec<Bounds>,
+    world_bounds: Bounds,
+    node_grid: LooseGrid,
+    edge_grid: LooseGrid,
     /// Spatial representatives for the fitted overview, in painter order.
-    overview_edges: Vec<usize>,
+    overview_nodes: Vec<u32>,
+    overview_edges: Vec<u32>,
+    /// Items whose geometry changed after the grids were built. They are
+    /// skipped in grid results and tested from these short lists instead.
+    node_moved: Vec<bool>,
+    moved_nodes: Vec<u32>,
+    edge_moved: Vec<bool>,
+    moved_edges: Vec<u32>,
+    /// Node → incident edges (CSR), built on the first incremental update.
+    node_edges: Option<(Vec<u32>, Vec<u32>)>,
+    drag_component: Option<(usize, Arc<[usize]>)>,
+    generation: u64,
+    built_at: Instant,
+    build_ms: f32,
+    missing_depth: bool,
+    missing_read_count: bool,
+    pub(crate) overlay: OverlayCache,
 }
 
 impl RenderCache {
     pub fn new(graph: &ViewGraph, layout: &Layout) -> Self {
-        let mut world_low = [f32::INFINITY; 2];
-        let mut world_high = [f32::NEG_INFINITY; 2];
-        let node_bounds = (0..graph.node_count())
+        let start = Instant::now();
+        let num_nodes = layout.num_nodes();
+        let node_bounds: Vec<Bounds> = (0..graph.nodes.len())
+            .into_par_iter()
+            .with_min_len(4096)
             .map(|node| {
-                let mut low = [f32::INFINITY; 2];
-                let mut high = [f32::NEG_INFINITY; 2];
-                for &point in layout.pts(node) {
-                    low[0] = low[0].min(point[0]);
-                    low[1] = low[1].min(point[1]);
-                    high[0] = high[0].max(point[0]);
-                    high[1] = high[1].max(point[1]);
+                if node < num_nodes {
+                    points_bounds(layout.pts(node))
+                } else {
+                    EMPTY_BOUNDS
                 }
-                world_low[0] = world_low[0].min(low[0]);
-                world_low[1] = world_low[1].min(low[1]);
-                world_high[0] = world_high[0].max(high[0]);
-                world_high[1] = world_high[1].max(high[1]);
-                (low, high)
             })
-            .collect::<Vec<_>>();
-
-        // At a fitted overview, many nodes land in the same few pixels. Keep
-        // one representative per world-space cell, but retain long segments
-        // whose geometry spans a cell. Selection is added at draw time.
-        const GRID_WIDTH: usize = 384;
-        const GRID_HEIGHT: usize = 256;
-        let cell_w = (world_high[0] - world_low[0]).max(1.0) / GRID_WIDTH as f32;
-        let cell_h = (world_high[1] - world_low[1]).max(1.0) / GRID_HEIGHT as f32;
-        let mut grid = vec![usize::MAX; GRID_WIDTH * GRID_HEIGHT];
-        let mut overview_nodes = Vec::new();
-        for (node, &(low, high)) in node_bounds.iter().enumerate() {
-            if high[0] - low[0] > cell_w || high[1] - low[1] > cell_h {
-                overview_nodes.push(node);
-                continue;
-            }
-            let point = layout.center(node);
-            let x = ((point[0] - world_low[0]) / cell_w) as usize;
-            let y = ((point[1] - world_low[1]) / cell_h) as usize;
-            let cell = &mut grid[y.min(GRID_HEIGHT - 1) * GRID_WIDTH + x.min(GRID_WIDTH - 1)];
-            if *cell == usize::MAX {
-                *cell = node;
-            }
-        }
-        overview_nodes.extend(grid.into_iter().filter(|&node| node != usize::MAX));
-        overview_nodes.sort_unstable();
-
-        let edge_endpoints = graph
+            .collect();
+        let edge_bounds: Vec<Bounds> = graph
             .edges
+            .par_iter()
+            .with_min_len(4096)
+            .map(|edge| edge_bounds(layout, edge))
+            .collect();
+        let world_bounds = node_bounds
             .iter()
-            .map(|edge| {
-                if edge.from >= layout.num_nodes() || edge.to >= layout.num_nodes() {
-                    return ([f32::NAN; 2], [f32::NAN; 2]);
-                }
-                let from = match edge.from_strand {
-                    Strand::Forward => layout.end(edge.from),
-                    Strand::Reverse => layout.start(edge.from),
-                };
-                let to = match edge.to_strand {
-                    Strand::Forward => layout.start(edge.to),
-                    Strand::Reverse => layout.end(edge.to),
-                };
-                (from, to)
-            })
-            .collect::<Vec<_>>();
-        let mut edges_by_span = edge_endpoints
-            .iter()
-            .enumerate()
-            .map(|(index, (from, to))| {
-                let dx = from[0] - to[0];
-                let dy = from[1] - to[1];
-                (dx * dx + dy * dy, index)
-            })
-            .collect::<Vec<_>>();
-        edges_by_span.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
-        let overview_edges = overview_edge_representatives(&edge_endpoints, world_low, world_high);
+            .filter(|bounds| is_finite(bounds))
+            .fold(EMPTY_BOUNDS, |acc, bounds| union(acc, *bounds));
+        let ((node_grid, edge_grid), (overview_nodes, overview_edges)) = rayon::join(
+            || {
+                rayon::join(
+                    || LooseGrid::build(&node_bounds, |_| true),
+                    || LooseGrid::build(&edge_bounds, |_| true),
+                )
+            },
+            || {
+                rayon::join(
+                    || overview_node_representatives(layout, &node_bounds, world_bounds),
+                    || overview_edge_representatives(&edge_bounds, world_bounds),
+                )
+            },
+        );
+        let (missing_depth, missing_read_count) = rayon::join(
+            || graph.nodes.par_iter().any(|node| node.depth.is_none()),
+            || graph.nodes.par_iter().any(|node| node.read_count.is_none()),
+        );
         Self {
             revision: layout.revision(),
+            node_count: graph.nodes.len(),
+            edge_count: graph.edges.len(),
+            point_count: layout.positions.len(),
+            node_moved: vec![false; node_bounds.len()],
+            edge_moved: vec![false; edge_bounds.len()],
             node_bounds,
-            world_bounds: (world_low, world_high),
+            edge_bounds,
+            world_bounds,
+            node_grid,
+            edge_grid,
             overview_nodes,
-            edge_endpoints,
-            edges_by_span,
             overview_edges,
+            moved_nodes: Vec::new(),
+            moved_edges: Vec::new(),
+            node_edges: None,
+            drag_component: None,
+            generation: next_generation(),
+            built_at: Instant::now(),
+            build_ms: start.elapsed().as_secs_f32() * 1000.0,
+            missing_depth,
+            missing_read_count,
+            overlay: OverlayCache::default(),
+        }
+    }
+
+    /// Whether this cache describes `graph` and `layout` (same element counts).
+    pub(crate) fn is_compatible(&self, graph: &ViewGraph, layout: &Layout) -> bool {
+        self.node_count == graph.nodes.len()
+            && self.edge_count == graph.edges.len()
+            && self.point_count == layout.positions.len()
+    }
+
+    /// Changes whenever any cached geometry changes.
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// A running layout moves everything; rebuild at most every four build
+    /// durations so rebuilding costs ≤ 20% of the frame budget.
+    pub(crate) fn rebuild_due(&self) -> bool {
+        self.built_at.elapsed().as_secs_f32() * 1000.0 >= self.build_ms * 4.0
+    }
+
+    /// Once many items moved, a full rebuild is cheaper than the side lists.
+    pub(crate) fn needs_rebuild(&self) -> bool {
+        self.moved_nodes.len() > 50_000.max(self.node_count / 8)
+    }
+
+    pub(crate) fn missing_values(&self, mode: &ColorMode) -> bool {
+        match mode {
+            ColorMode::Depth => self.missing_depth,
+            ColorMode::ReadCount => self.missing_read_count,
+            _ => false,
+        }
+    }
+
+    /// Nodes of the connected component containing `node`, cached per grab.
+    pub(crate) fn component_of(&mut self, graph: &ViewGraph, node: usize) -> Arc<[usize]> {
+        if let Some((cached, nodes)) = &self.drag_component
+            && (*cached == node || nodes.contains(&node))
+        {
+            return nodes.clone();
+        }
+        let nodes: Arc<[usize]> = graph
+            .components
+            .iter()
+            .find(|component| component.nodes.contains(&node))
+            .map_or_else(
+                || Arc::from(vec![node]),
+                |component| Arc::from(component.nodes.as_slice()),
+            );
+        self.drag_component = Some((node, nodes.clone()));
+        nodes
+    }
+
+    /// The component most recently passed to [`Self::component_of`].
+    pub(crate) fn last_drag_component(&self) -> Option<Arc<[usize]>> {
+        self.drag_component.as_ref().map(|(_, nodes)| nodes.clone())
+    }
+
+    pub(crate) fn forget_drag_component(&mut self) {
+        self.drag_component = None;
+    }
+
+    /// Recompute geometry for `nodes` and their links after they moved.
+    pub(crate) fn update_nodes(&mut self, graph: &ViewGraph, layout: &Layout, nodes: &[usize]) {
+        if self.node_edges.is_none() {
+            let mut starts = vec![0u32; self.node_count + 1];
+            for edge in &graph.edges {
+                for node in [edge.from, edge.to] {
+                    if node < self.node_count {
+                        starts[node + 1] += 1;
+                    }
+                }
+            }
+            for index in 1..starts.len() {
+                starts[index] += starts[index - 1];
+            }
+            let mut cursor = starts.clone();
+            let mut list = vec![0u32; *starts.last().unwrap() as usize];
+            for (index, edge) in graph.edges.iter().enumerate() {
+                for node in [edge.from, edge.to] {
+                    if node < self.node_count {
+                        list[cursor[node] as usize] = index as u32;
+                        cursor[node] += 1;
+                    }
+                }
+            }
+            self.node_edges = Some((starts, list));
+        }
+        let (starts, list) = self.node_edges.as_ref().unwrap();
+        for &node in nodes {
+            if node >= self.node_count || node >= layout.num_nodes() {
+                continue;
+            }
+            let bounds = points_bounds(layout.pts(node));
+            self.node_bounds[node] = bounds;
+            self.world_bounds = union(self.world_bounds, bounds);
+            if !self.node_moved[node] {
+                self.node_moved[node] = true;
+                self.moved_nodes.push(node as u32);
+            }
+            for &edge in &list[starts[node] as usize..starts[node + 1] as usize] {
+                let edge = edge as usize;
+                self.edge_bounds[edge] = edge_bounds(layout, &graph.edges[edge]);
+                if !self.edge_moved[edge] {
+                    self.edge_moved[edge] = true;
+                    self.moved_edges.push(edge as u32);
+                }
+            }
+        }
+        self.revision = layout.revision();
+        self.generation = next_generation();
+    }
+
+    fn query_nodes(&self, view: &Bounds, out: &mut Vec<u32>) {
+        self.node_grid.query(view, &self.node_bounds, out);
+        if !self.moved_nodes.is_empty() {
+            out.retain(|&node| !self.node_moved[node as usize]);
+            out.extend(
+                self.moved_nodes
+                    .iter()
+                    .filter(|&&node| intersects(&self.node_bounds[node as usize], view)),
+            );
+        }
+    }
+
+    fn query_edges(&self, view: &Bounds, out: &mut Vec<u32>) {
+        self.edge_grid.query(view, &self.edge_bounds, out);
+        if !self.moved_edges.is_empty() {
+            out.retain(|&edge| !self.edge_moved[edge as usize]);
+            out.extend(
+                self.moved_edges
+                    .iter()
+                    .filter(|&&edge| intersects(&self.edge_bounds[edge as usize], view)),
+            );
         }
     }
 }
 
-fn overview_edge_representatives(
-    endpoints: &[([f32; 2], [f32; 2])],
-    world_low: [f32; 2],
-    world_high: [f32; 2],
-) -> Vec<usize> {
+fn overview_node_representatives(layout: &Layout, bounds: &[Bounds], world: Bounds) -> Vec<u32> {
+    // At a fitted overview, many nodes land in the same few pixels. Keep
+    // one representative per world-space cell, but retain long segments
+    // whose geometry spans a cell. Selection is added at draw time.
+    const GRID_WIDTH: usize = 384;
+    const GRID_HEIGHT: usize = 256;
+    if !is_finite(&world) {
+        return Vec::new();
+    }
+    let cell_w = (world[2] - world[0]).max(1.0) / GRID_WIDTH as f32;
+    let cell_h = (world[3] - world[1]).max(1.0) / GRID_HEIGHT as f32;
+    let mut grid = vec![u32::MAX; GRID_WIDTH * GRID_HEIGHT];
+    let mut nodes = Vec::new();
+    for (node, b) in bounds.iter().enumerate() {
+        if !is_finite(b) {
+            continue;
+        }
+        if b[2] - b[0] > cell_w || b[3] - b[1] > cell_h {
+            nodes.push(node as u32);
+            continue;
+        }
+        let point = layout.center(node);
+        let x = ((point[0] - world[0]) / cell_w) as usize;
+        let y = ((point[1] - world[1]) / cell_h) as usize;
+        let cell = &mut grid[y.min(GRID_HEIGHT - 1) * GRID_WIDTH + x.min(GRID_WIDTH - 1)];
+        if *cell == u32::MAX {
+            *cell = node as u32;
+        }
+    }
+    nodes.extend(grid.into_iter().filter(|&node| node != u32::MAX));
+    nodes.sort_unstable();
+    nodes
+}
+
+fn overview_edge_representatives(bounds: &[Bounds], world: Bounds) -> Vec<u32> {
     // A compact layout can make tens of thousands of links exceed one screen
     // pixel at fit zoom. Retain the longest link in each roughly 2.5-pixel
-    // cell and direction for a 1280x720 viewport.
+    // cell and direction class for a 1280x720 viewport.
     const GRID_WIDTH: usize = 512;
     const GRID_HEIGHT: usize = 288;
-    const DIRECTIONS: usize = 4;
-    let cell_w = (world_high[0] - world_low[0]).max(1.0) / GRID_WIDTH as f32;
-    let cell_h = (world_high[1] - world_low[1]).max(1.0) / GRID_HEIGHT as f32;
-    let mut slots = vec![(f32::NEG_INFINITY, usize::MAX); GRID_WIDTH * GRID_HEIGHT * DIRECTIONS];
-    for (index, &(from, to)) in endpoints.iter().enumerate() {
-        let dx = to[0] - from[0];
-        let dy = to[1] - from[1];
+    const DIRECTIONS: usize = 2;
+    if !is_finite(&world) {
+        return Vec::new();
+    }
+    let cell_w = (world[2] - world[0]).max(1.0) / GRID_WIDTH as f32;
+    let cell_h = (world[3] - world[1]).max(1.0) / GRID_HEIGHT as f32;
+    let mut slots = vec![(f32::NEG_INFINITY, u32::MAX); GRID_WIDTH * GRID_HEIGHT * DIRECTIONS];
+    for (index, b) in bounds.iter().enumerate() {
+        let (dx, dy) = (b[2] - b[0], b[3] - b[1]);
         let span_sq = dx * dx + dy * dy;
         if !span_sq.is_finite() {
             continue;
         }
-        let middle = [from[0] + dx * 0.5, from[1] + dy * 0.5];
-        let x = ((middle[0] - world_low[0]) / cell_w) as usize;
-        let y = ((middle[1] - world_low[1]) / cell_h) as usize;
-        let direction = usize::from(dx.abs() < dy.abs()) * 2 + usize::from(dx * dy < 0.0);
+        let x = (((b[0] + b[2]) * 0.5 - world[0]) / cell_w) as usize;
+        let y = (((b[1] + b[3]) * 0.5 - world[1]) / cell_h) as usize;
+        let direction = usize::from(dx < dy);
         let cell =
             (y.min(GRID_HEIGHT - 1) * GRID_WIDTH + x.min(GRID_WIDTH - 1)) * DIRECTIONS + direction;
         if span_sq > slots[cell].0 {
-            slots[cell] = (span_sq, index);
+            slots[cell] = (span_sq, index as u32);
         }
     }
-    let mut selected = slots
+    let mut selected: Vec<u32> = slots
         .into_iter()
-        .filter_map(|(_, index)| (index != usize::MAX).then_some(index))
-        .collect::<Vec<_>>();
+        .filter_map(|(_, index)| (index != u32::MAX).then_some(index))
+        .collect();
     selected.sort_unstable();
     selected
 }
 
 fn is_fitted_overview(cache: &RenderCache, viewport: Rect, zoom: f32, node_count: usize) -> bool {
-    let (low, high) = cache.world_bounds;
-    let fit_zoom = (viewport.width() * 0.85 / (high[0] - low[0]).max(1.0))
-        .min(viewport.height() * 0.85 / (high[1] - low[1]).max(1.0));
+    let w = cache.world_bounds;
+    let fit_zoom = (viewport.width() * 0.85 / (w[2] - w[0]).max(1.0))
+        .min(viewport.height() * 0.85 / (w[3] - w[1]).max(1.0));
     node_count >= 100_000 && zoom <= fit_zoom * 1.05
 }
 
@@ -250,26 +488,47 @@ impl Default for RenderParams {
     }
 }
 
-fn draw_dashed_segment(painter: &Painter, start: Pos2, end: Pos2, stroke: Stroke) {
-    let delta = end - start;
-    let length = delta.length();
-    if length <= f32::EPSILON {
-        return;
+impl RenderParams {
+    /// Segment half-width in screen points; grows modestly with zoom so
+    /// segments stay visible when zoomed out.
+    pub(crate) fn half_width(&self) -> f32 {
+        (8.0 * self.node_scale * self.zoom.max(0.0).sqrt()).clamp(1.5, 40.0)
     }
-    let direction = delta / length;
-    let dash = 6.0_f32;
-    let gap = 4.0_f32;
-    let mut offset = 0.0_f32;
-    while offset < length {
-        let dash_end = (offset + dash).min(length);
-        painter.line_segment(
-            [start + direction * offset, start + direction * dash_end],
-            stroke,
-        );
-        offset += dash + gap;
+
+    /// Link width in screen points.
+    pub(crate) fn link_width(&self) -> f32 {
+        (self.half_width() * 0.22).clamp(1.0, 4.0)
+    }
+
+    fn to_screen(&self, viewport: Rect) -> impl Fn([f32; 2]) -> Pos2 + Copy {
+        let zoom = self.zoom;
+        let offset = self.pan + viewport.center().to_vec2();
+        move |world: [f32; 2]| Pos2::new(world[0] * zoom + offset.x, world[1] * zoom + offset.y)
+    }
+
+    /// World-space bounds of `viewport`, expanded by `margin_px` screen points.
+    fn view_bounds(&self, viewport: Rect, margin_px: f32) -> Bounds {
+        let zoom = self.zoom.max(1e-9);
+        let offset = self.pan + viewport.center().to_vec2();
+        [
+            (viewport.left() - margin_px - offset.x) / zoom,
+            (viewport.top() - margin_px - offset.y) / zoom,
+            (viewport.right() + margin_px - offset.x) / zoom,
+            (viewport.bottom() + margin_px - offset.y) / zoom,
+        ]
     }
 }
 
+/// Per-frame interaction state that is not part of the render settings.
+#[derive(Default)]
+pub(crate) struct FrameOptions<'a> {
+    pub(crate) hovered: Option<usize>,
+    /// Screen regions (legend, minimap) that labels must avoid.
+    pub(crate) reserved: &'a [Rect],
+}
+
+/// Draw without a cache (tests and benchmarks); visibility is scanned.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn draw_graph(
     painter: &Painter,
     viewport: Rect,
@@ -278,9 +537,19 @@ pub fn draw_graph(
     selection: &Selection,
     params: &RenderParams,
 ) {
-    draw_graph_inner(painter, viewport, graph, layout, selection, params, None);
+    draw_graph_frame(
+        painter,
+        viewport,
+        graph,
+        layout,
+        selection,
+        params,
+        None,
+        &FrameOptions::default(),
+    );
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn draw_graph_cached(
     painter: &Painter,
     viewport: Rect,
@@ -290,7 +559,7 @@ pub fn draw_graph_cached(
     params: &RenderParams,
     cache: &RenderCache,
 ) {
-    draw_graph_inner(
+    draw_graph_frame(
         painter,
         viewport,
         graph,
@@ -298,10 +567,118 @@ pub fn draw_graph_cached(
         selection,
         params,
         Some(cache),
+        &FrameOptions::default(),
     );
 }
 
-fn draw_graph_inner(
+/// Visible node indices in ascending (painter) order.
+fn collect_nodes(
+    cache: Option<&RenderCache>,
+    graph: &ViewGraph,
+    layout: &Layout,
+    selection: &Selection,
+    view: &Bounds,
+    overview: bool,
+    out: &mut Vec<u32>,
+) {
+    let count = graph.nodes.len().min(layout.num_nodes());
+    match cache {
+        Some(cache) if overview => {
+            out.extend_from_slice(&cache.overview_nodes);
+            out.extend(selection.nodes.iter().map(|&node| node as u32));
+            out.extend_from_slice(&cache.moved_nodes);
+            out.retain(|&node| (node as usize) < count);
+            out.sort_unstable();
+            out.dedup();
+        }
+        Some(cache) => {
+            cache.query_nodes(view, out);
+            out.retain(|&node| (node as usize) < count);
+            out.sort_unstable();
+        }
+        None => out.extend(
+            (0..count)
+                .filter(|&node| intersects(&points_bounds(layout.pts(node)), view))
+                .map(|node| node as u32),
+        ),
+    }
+}
+
+fn collect_edges(
+    cache: Option<&RenderCache>,
+    graph: &ViewGraph,
+    layout: &Layout,
+    selection: &Selection,
+    view: &Bounds,
+    overview: bool,
+    out: &mut Vec<u32>,
+) {
+    match cache {
+        Some(cache) if overview => {
+            out.extend_from_slice(&cache.overview_edges);
+            if !selection.edges.is_empty() {
+                // Selected links stay visible even if another link
+                // represents their overview cell.
+                out.extend(graph.edges.iter().enumerate().filter_map(|(index, edge)| {
+                    selection
+                        .edges
+                        .contains(&(edge.from, edge.to))
+                        .then_some(index as u32)
+                }));
+            }
+            out.extend_from_slice(&cache.moved_edges);
+            out.sort_unstable();
+            out.dedup();
+        }
+        Some(cache) => {
+            cache.query_edges(view, out);
+            out.sort_unstable();
+        }
+        None => out.extend(
+            graph
+                .edges
+                .iter()
+                .enumerate()
+                .filter(|(_, edge)| intersects(&edge_bounds(layout, edge), view))
+                .map(|(index, _)| index as u32),
+        ),
+    }
+}
+
+fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let channel = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Color32::from_rgb(
+        channel(a.r(), b.r()),
+        channel(a.g(), b.g()),
+        channel(a.b(), b.b()),
+    )
+}
+
+/// Opaque dimming toward the canvas: overlapping dimmed segments do not
+/// produce darker spots, and hue is reduced so overlays stand out.
+fn dim(color: Color32, background: Color32) -> Color32 {
+    let grey = ((color.r() as u16 + color.g() as u16 + color.b() as u16) / 3) as u8;
+    mix(
+        mix(color, Color32::from_rgb(grey, grey, grey), 0.5),
+        background,
+        0.68,
+    )
+}
+
+fn rim(color: Color32) -> Color32 {
+    Color32::from_rgb(color.r() / 2, color.g() / 2, color.b() / 2)
+}
+
+struct LabelCandidate {
+    node: u32,
+    rank: u8,
+    length: f32,
+    anchor: Pos2,
+    dimmed: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_graph_frame(
     painter: &Painter,
     viewport: Rect,
     graph: &ViewGraph,
@@ -309,309 +686,287 @@ fn draw_graph_inner(
     selection: &Selection,
     params: &RenderParams,
     cache: Option<&RenderCache>,
+    frame: &FrameOptions<'_>,
 ) {
-    let transform = |world: [f32; 2]| -> Pos2 {
-        Pos2::new(
-            world[0] * params.zoom + params.pan.x + viewport.center().x,
-            world[1] * params.zoom + params.pan.y + viewport.center().y,
-        )
-    };
-
+    let cache = cache.filter(|cache| {
+        cache.node_count == graph.nodes.len() && cache.edge_count == graph.edges.len()
+    });
     let lod = params.zoom;
-    let num_nodes = layout.num_nodes();
+    let to_screen = params.to_screen(viewport);
+    let feather = 1.0 / painter.pixels_per_point().max(0.1);
+    let half_h = params.half_width();
+    let view = params.view_bounds(viewport, half_h + 4.0);
+    let overview =
+        cache.is_some_and(|cache| is_fitted_overview(cache, viewport, lod, graph.nodes.len()));
+    let mut ids = Vec::new();
 
-    // Segment half-width in screen pixels. Bandage uses a fixed pixel width that
-    // scales modestly with zoom so nodes stay visible when zoomed out.
-    let half_h = (8.0 * params.node_scale * lod.sqrt()).clamp(1.5, 40.0);
-    let margin = (half_h + 4.0) / lod.max(1e-9);
-    let world_min = [
-        (viewport.left() - viewport.center().x - params.pan.x) / lod.max(1e-9) - margin,
-        (viewport.top() - viewport.center().y - params.pan.y) / lod.max(1e-9) - margin,
-    ];
-    let world_max = [
-        (viewport.right() - viewport.center().x - params.pan.x) / lod.max(1e-9) + margin,
-        (viewport.bottom() - viewport.center().y - params.pan.y) / lod.max(1e-9) + margin,
-    ];
-
-    // --- Draw edges first (under nodes) ---
-    let edge_alpha = (params.edge_opacity * 255.0) as u8;
+    // --- Links (under segments) ---
     if lod > params.edge_visible_min_zoom {
-        // This is the same one-pixel test used below, evaluated against cached
-        // world-space spans. Keep a small margin for floating-point rounding.
-        let overview_edges = cache
-            .filter(|cache| is_fitted_overview(cache, viewport, lod, graph.nodes.len()))
-            .map(|cache| {
-                if selection.edges.is_empty() {
-                    Cow::Borrowed(cache.overview_edges.as_slice())
-                } else {
-                    // Selected links stay visible even if another link
-                    // represents their overview cell.
-                    let mut indices = cache.overview_edges.clone();
-                    indices.extend(graph.edges.iter().enumerate().filter_map(|(index, edge)| {
-                        selection
-                            .edges
-                            .contains(&(edge.from, edge.to))
-                            .then_some(index)
-                    }));
-                    indices.sort_unstable();
-                    indices.dedup();
-                    Cow::Owned(indices)
-                }
-            });
-        let long_edges = cache
-            .filter(|_| overview_edges.is_none())
-            .filter(|_| selection.edges.is_empty())
-            .and_then(|cache| {
-                let cutoff_sq = 0.9 / (lod * lod);
-                let end = cache
-                    .edges_by_span
-                    .partition_point(|(span_sq, _)| *span_sq >= cutoff_sq);
-                if end >= graph.edges.len() / 4 {
-                    return None;
-                }
-                let mut indices = cache.edges_by_span[..end]
-                    .iter()
-                    .map(|&(_, index)| index)
-                    .collect::<Vec<_>>();
-                // Keep the original painter order at edge crossings.
-                indices.sort_unstable();
-                Some(indices)
-            });
-        let edge_count = overview_edges.as_ref().map_or_else(
-            || long_edges.as_ref().map_or(graph.edges.len(), Vec::len),
-            |edges| edges.len(),
-        );
-        for position in 0..edge_count {
-            let edge_index = overview_edges.as_ref().map_or_else(
-                || {
-                    long_edges
-                        .as_ref()
-                        .map_or(position, |edges| edges[position])
-                },
-                |edges| edges[position],
-            );
-            let edge = &graph.edges[edge_index];
-            if edge.from >= num_nodes || edge.to >= num_nodes {
+        collect_edges(cache, graph, layout, selection, &view, overview, &mut ids);
+        let mut links = MeshBuilder::new(feather);
+        let mut selected_links = MeshBuilder::new(feather);
+        let width = params.link_width();
+        let alpha = params.edge_opacity.clamp(0.0, 1.0) * if params.dim_base { 0.35 } else { 1.0 };
+        let color = params.canvas_foreground.gamma_multiply(alpha);
+        for &index in &ids {
+            let edge = &graph.edges[index as usize];
+            let Some((a, b)) = edge_endpoints(layout, edge) else {
                 continue;
-            }
-
-            // Connect the correct endpoint of each segment based on strand:
-            //   Forward exits from last physics node (end),
-            //   Reverse exits from first physics node (start).
-            let (p0_world, p1_world) = if let Some(cache) = cache {
-                cache.edge_endpoints[edge_index]
-            } else {
-                (
-                    match edge.from_strand {
-                        Strand::Forward => layout.end(edge.from),
-                        Strand::Reverse => layout.start(edge.from),
-                    },
-                    match edge.to_strand {
-                        Strand::Forward => layout.start(edge.to),
-                        Strand::Reverse => layout.end(edge.to),
-                    },
-                )
             };
-
-            if p0_world[0].max(p1_world[0]) < world_min[0]
-                || p0_world[1].max(p1_world[1]) < world_min[1]
-                || p0_world[0].min(p1_world[0]) > world_max[0]
-                || p0_world[1].min(p1_world[1]) > world_max[1]
-            {
+            let bounds = [
+                a[0].min(b[0]),
+                a[1].min(b[1]),
+                a[0].max(b[0]),
+                a[1].max(b[1]),
+            ];
+            if !intersects(&bounds, &view) {
                 continue;
             }
-
-            let p0 = transform(p0_world);
-            let p1 = transform(p1_world);
-
-            let is_selected = selection.edges.contains(&(edge.from, edge.to));
-            if !viewport.intersects(Rect::from_two_pos(p0, p1).expand(2.0))
-                || (!is_selected && p0.distance_sq(p1) < 1.0)
-            {
+            let (a, b) = (to_screen(a), to_screen(b));
+            let is_selected =
+                !selection.edges.is_empty() && selection.edges.contains(&(edge.from, edge.to));
+            if !is_selected && a.distance_sq(b) < 1.0 {
                 continue;
             }
-            let color = if is_selected {
-                params.selection_color
+            let (mesh, width, color) = if is_selected {
+                (&mut selected_links, width + 1.5, params.selection_color)
             } else {
-                Color32::from_rgba_unmultiplied(
-                    params.canvas_foreground.r(),
-                    params.canvas_foreground.g(),
-                    params.canvas_foreground.b(),
-                    edge_alpha,
-                )
+                (&mut links, width, color)
             };
-
-            let edge_w = if is_selected { 2.0 } else { 1.0 };
-            let stroke = Stroke::new(edge_w, color);
             if matches!(edge.kind, EdgeKind::Jump { .. }) {
-                draw_dashed_segment(painter, p0, p1, stroke);
+                mesh.dashed_line(a, b, width, color, 4.0 + 2.0 * width, 3.0 + width);
             } else {
-                painter.line_segment([p0, p1], stroke);
+                mesh.line(a, b, width, color);
+            }
+        }
+        for mesh in [links, selected_links] {
+            if !mesh.is_empty() {
+                painter.add(egui::Shape::mesh(mesh.mesh));
             }
         }
     }
 
-    let overview_indices = cache.and_then(|cache| {
-        if !is_fitted_overview(cache, viewport, lod, graph.nodes.len()) {
-            return None;
-        }
-        let mut indices = cache.overview_nodes.clone();
-        indices.extend(selection.nodes.iter().copied());
-        indices.sort_unstable();
-        indices.dedup();
-        Some(indices)
-    });
-
-    // Merge indistinguishable overview dots into screen cells.
+    // --- Segments ---
+    ids.clear();
+    collect_nodes(cache, graph, layout, selection, &view, overview, &mut ids);
+    let mut base = MeshBuilder::new(feather);
+    let mut top = MeshBuilder::new(feather);
     let mut occupied_dots = DotCells::new(viewport);
-    // --- Draw nodes as thick polylines through all physics-node chain points ---
-    let node_count = overview_indices
-        .as_ref()
-        .map_or(graph.nodes.len(), Vec::len);
-    for position in 0..node_count {
-        let ni = overview_indices
-            .as_ref()
-            .map_or(position, |nodes| nodes[position]);
+    let mut screen = Vec::new();
+    let mut smooth = Vec::new();
+    let mut body = Vec::new();
+    let mut candidates = Vec::new();
+    let has_selection = !selection.nodes.is_empty();
+    let rim_width = if half_h >= 2.5 { 1.2 } else { 0.0 };
+    for &node_index in &ids {
+        let ni = node_index as usize;
         let node = &graph.nodes[ni];
-        if ni >= num_nodes {
+        let points = layout.pts(ni);
+        let bounds = cache.map_or_else(|| points_bounds(points), |cache| cache.node_bounds[ni]);
+        let (screen_min, screen_max) = (
+            to_screen([bounds[0], bounds[1]]),
+            to_screen([bounds[2], bounds[3]]),
+        );
+        if !viewport.intersects(Rect::from_min_max(screen_min, screen_max).expand(half_h + 4.0)) {
             continue;
         }
-
-        let pts = layout.pts(ni);
-        if pts.is_empty() {
-            continue;
+        let is_selected = has_selection && selection.nodes.contains(&ni);
+        let is_hovered = frame.hovered == Some(ni);
+        let dimmed = params.dim_base && !is_selected;
+        let mut fill = node_color(node, params);
+        if dimmed {
+            fill = dim(fill, params.canvas_background);
         }
-
-        // Viewport culling: reuse settled-layout bounds while panning or zooming.
-        let (bmin, bmax) = if let Some(cache) = cache {
-            cache.node_bounds[ni]
+        let mesh = if is_selected || is_hovered {
+            &mut top
         } else {
-            let mut bmin = [f32::MAX; 2];
-            let mut bmax = [f32::MIN; 2];
-            for &p in pts {
-                bmin[0] = bmin[0].min(p[0]);
-                bmin[1] = bmin[1].min(p[1]);
-                bmax[0] = bmax[0].max(p[0]);
-                bmax[1] = bmax[1].max(p[1]);
-            }
-            (bmin, bmax)
+            &mut base
         };
-        if bmax[0] < world_min[0]
-            || bmax[1] < world_min[1]
-            || bmin[0] > world_max[0]
-            || bmin[1] > world_max[1]
-        {
-            continue;
-        }
-        let screen_min = transform(bmin);
-        let screen_max = transform(bmax);
-        let bbox = Rect::from_two_pos(screen_min, screen_max).expand(half_h + 4.0);
-        if !viewport.intersects(bbox) {
-            continue;
-        }
 
-        let is_selected = selection.nodes.contains(&ni);
-        let mut base_color = node_color(node, params);
-        if params.dim_base && !is_selected {
-            base_color = base_color.gamma_multiply(0.35);
-        }
-        let border_color = if is_selected {
-            params.selection_color
-        } else {
-            base_color.gamma_multiply(0.55)
-        };
-        let border_w = if is_selected { 2.5_f32 } else { 1.5_f32 };
-
-        if pts.len() == 1 || (screen_max.x - screen_min.x).max(screen_max.y - screen_min.y) < 3.0 {
-            // Single point or extreme zoom-out: dot.
-            let sc = transform(pts[pts.len() / 2]);
-            if is_selected || occupied_dots.insert(sc) {
-                painter.circle_filled(
-                    sc,
+        let extent = (screen_max.x - screen_min.x).max(screen_max.y - screen_min.y);
+        if points.len() == 1 || extent < 3.0 {
+            let center = to_screen(points[points.len() / 2]);
+            if is_selected || is_hovered || occupied_dots.insert(center) {
+                mesh.dot(
+                    center,
                     half_h,
                     if is_selected {
-                        border_color
+                        params.selection_color
                     } else {
-                        base_color
+                        fill
                     },
                 );
             }
-        } else {
-            // Draw each chain segment as a filled quadrilateral (thick line segment).
-            // At each interior joint, draw a filled circle to cap the gap.
-            let screen_pts: Vec<Pos2> = pts.iter().map(|&w| transform(w)).collect();
+            continue;
+        }
 
-            if lod <= 0.15 {
-                // One polyline instead of a polygon and joint disc per sample.
-                painter.add(egui::Shape::line(
-                    screen_pts.clone(),
-                    Stroke::new(
-                        2.0 * half_h,
-                        if is_selected {
-                            border_color
-                        } else {
-                            base_color
-                        },
-                    ),
-                ));
-            } else {
-                for i in 0..screen_pts.len().saturating_sub(1) {
-                    let a = screen_pts[i];
-                    let b = screen_pts[i + 1];
-                    let seg_dir = b - a;
-                    let seg_len = seg_dir.length();
-                    if seg_len < 0.5 {
-                        continue;
-                    }
-                    let n = Vec2::new(-seg_dir.y, seg_dir.x) / seg_len * half_h;
-
-                    let quad = vec![a + n, a - n, b - n, b + n];
-                    let stroke = Stroke::new(border_w, border_color);
-                    painter.add(egui::Shape::convex_polygon(quad, base_color, stroke));
-                }
-
-                // Fill joints so there are no gaps between quads.
-                for &sc in &screen_pts[1..screen_pts.len().saturating_sub(1)] {
-                    painter.circle_filled(sc, half_h, base_color);
-                }
-            }
-
-            // Arrowhead at the END endpoint to show strand direction.
-            if lod > 0.15 {
-                let last = screen_pts[screen_pts.len() - 1];
-                let penult = screen_pts[screen_pts.len() - 2];
-                draw_arrow_tip(painter, penult, last, half_h, border_color);
-            }
-
-            // Text label at midpoint.
-            if params.show_labels {
-                let mid = screen_pts[screen_pts.len() / 2];
-                // Estimate on-screen segment length for label culling.
-                let total_screen_len: f32 =
-                    screen_pts.windows(2).map(|w| w[0].distance(w[1])).sum();
-                if lod > 0.6 && total_screen_len > 30.0 {
-                    let label = if lod > 1.5 {
-                        format!("{}\n{}", node.name, format_bp(node.length))
+        // Screen polyline without sub-pixel steps.
+        screen.clear();
+        let mut total = 0.0;
+        for (index, &point) in points.iter().enumerate() {
+            let point = to_screen(point);
+            match screen.last() {
+                Some(&last) if index + 1 < points.len() && point.distance_sq(last) < 0.25 => {}
+                Some(&last) => {
+                    let step = point.distance(last);
+                    if step < 0.05 {
+                        screen.pop();
+                        screen.push(point);
                     } else {
-                        node.name.to_string()
-                    };
-                    painter.text(
-                        mid,
-                        egui::Align2::CENTER_CENTER,
-                        &label,
-                        FontId::proportional((11.0 * lod).clamp(9.0, 14.0)),
-                        params.canvas_foreground,
-                    );
-                } else if lod > 0.08 && total_screen_len > 12.0 {
-                    painter.text(
-                        mid,
-                        egui::Align2::CENTER_CENTER,
-                        format_bp(node.length),
-                        FontId::monospace(7.0),
-                        params.canvas_foreground,
-                    );
+                        total += step;
+                        screen.push(point);
+                    }
                 }
+                None => screen.push(point),
             }
+        }
+        if screen.len() < 2 || total < 0.5 {
+            mesh.dot(screen[0], half_h, fill);
+            continue;
+        }
+        let polyline: &[Pos2] = if screen.len() >= 3 && total / (screen.len() - 1) as f32 > 12.0 {
+            smooth.clear();
+            smooth_into(&screen, 6.0, &mut smooth);
+            &smooth
+        } else {
+            &screen
+        };
+
+        let (border, border_width) = if is_selected {
+            (params.selection_color, 2.5)
+        } else if is_hovered {
+            (params.canvas_foreground, 1.5)
+        } else {
+            (rim(fill), rim_width)
+        };
+        let arrow_len = if lod > 0.15 {
+            (2.0 * half_h).min(total * 0.45)
+        } else {
+            0.0
+        };
+        body.clear();
+        let (arrow_base, tip) = if arrow_len > 1.0 {
+            split_arrow(polyline, arrow_len, &mut body)
+        } else {
+            body.extend_from_slice(polyline);
+            (Pos2::ZERO, Pos2::ZERO)
+        };
+        let has_arrow = arrow_len > 1.0 && body.len() >= 2;
+        if !has_arrow && arrow_len > 1.0 {
+            body.clear();
+            body.extend_from_slice(polyline);
+        }
+        if border_width > 0.0 {
+            // The rim extends behind the blunt start and around the tip.
+            let first = body[0];
+            let direction = (body[1] - first).normalized();
+            body[0] = first - direction * border_width;
+            let normal = mesh.ribbon(&body, half_h + border_width, border, true, !has_arrow);
+            body[0] = first;
+            if has_arrow && let Some(normal) = normal {
+                let length = arrow_base.distance(tip).max(1e-3);
+                let slant = (length * length + half_h * half_h).sqrt();
+                let axis = (tip - arrow_base) / length;
+                mesh.arrow_tip(
+                    arrow_base,
+                    normal,
+                    half_h + border_width * slant / length,
+                    tip + axis * (border_width * slant / half_h),
+                    border,
+                );
+            }
+        }
+        if let Some(normal) = mesh.ribbon(&body, half_h, fill, true, !has_arrow)
+            && has_arrow
+        {
+            mesh.arrow_tip(arrow_base, normal, half_h, tip, fill);
+        }
+
+        if params.show_labels && total >= 36.0 {
+            candidates.push(LabelCandidate {
+                node: node_index,
+                rank: if is_selected {
+                    0
+                } else if is_hovered {
+                    1
+                } else {
+                    2
+                },
+                length: total,
+                anchor: point_at_half_length(polyline, total),
+                dimmed,
+            });
+        }
+    }
+    for mesh in [base, top] {
+        if !mesh.is_empty() {
+            painter.add(egui::Shape::mesh(mesh.mesh));
+        }
+    }
+
+    draw_canvas_labels(painter, viewport, graph, params, frame, half_h, candidates);
+}
+
+fn point_at_half_length(points: &[Pos2], total: f32) -> Pos2 {
+    let mut remaining = total * 0.5;
+    for pair in points.windows(2) {
+        let length = pair[0].distance(pair[1]);
+        if length >= remaining && length > 0.0 {
+            return pair[0] + (pair[1] - pair[0]) * (remaining / length);
+        }
+        remaining -= length;
+    }
+    points[points.len() / 2]
+}
+
+fn draw_canvas_labels(
+    painter: &Painter,
+    viewport: Rect,
+    graph: &ViewGraph,
+    params: &RenderParams,
+    frame: &FrameOptions<'_>,
+    half_h: f32,
+    mut candidates: Vec<LabelCandidate>,
+) {
+    if candidates.is_empty() {
+        return;
+    }
+    const MAX_CANDIDATES: usize = 1500;
+    const MAX_ATTEMPTS: usize = 600;
+    let order = |a: &LabelCandidate, b: &LabelCandidate| {
+        a.rank
+            .cmp(&b.rank)
+            .then(b.length.total_cmp(&a.length))
+            .then(a.node.cmp(&b.node))
+    };
+    if candidates.len() > MAX_CANDIDATES {
+        candidates.select_nth_unstable_by(MAX_CANDIDATES, order);
+        candidates.truncate(MAX_CANDIDATES);
+    }
+    candidates.sort_unstable_by(order);
+
+    let mut placer = LabelPlacer::new(viewport, 4.0);
+    for &rect in frame.reserved {
+        placer.block(rect);
+    }
+    let font = FontId::proportional((11.0 * params.zoom.max(0.0).sqrt()).clamp(10.0, 13.0));
+    let halo = params.canvas_background.gamma_multiply(0.8);
+    for candidate in candidates.iter().take(MAX_ATTEMPTS) {
+        let name = &graph.nodes[candidate.node as usize].name;
+        let color = if candidate.dimmed {
+            params.canvas_foreground.gamma_multiply(0.6)
+        } else {
+            params.canvas_foreground
+        };
+        let galley = painter.layout_no_wrap(
+            truncate_label(name, MAX_LABEL_CHARS).into_owned(),
+            font.clone(),
+            color,
+        );
+        let size = galley.size() + vec2(8.0, 3.0);
+        if let Some(rect) = placer.place_near(candidate.anchor, size, half_h) {
+            painter.rect_filled(rect, 3.0, halo);
+            painter.galley(rect.min + vec2(4.0, 1.5), galley, color);
         }
     }
 }
@@ -621,7 +976,8 @@ fn draw_graph_inner(
 /// Paths and walks highlight their oriented segment traversal. Containments
 /// attach to the corresponding fractional position along the drawn container
 /// polyline. Filtered-out segments are skipped rather than forcing them back
-/// into the current view.
+/// into the current view. Resolved steps are cached in `cache` per selected
+/// overlay; without a cache they are resolved for this frame only.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_gfa_overlays(
     painter: &Painter,
@@ -633,128 +989,72 @@ pub fn draw_gfa_overlays(
     selected_path: Option<usize>,
     selected_walk: Option<usize>,
     show_containments: bool,
+    cache: Option<&mut RenderCache>,
 ) {
-    let path_color = Color32::from_rgb(245, 170, 55);
-    let walk_color = Color32::from_rgb(65, 205, 220);
-    let containment_color = Color32::from_rgb(190, 125, 235);
+    if selected_path.is_none() && selected_walk.is_none() && !show_containments {
+        return;
+    }
+    let mut temporary = OverlayCache::default();
+    let (overlay, generation) = match cache {
+        Some(cache) if cache.is_compatible(graph, layout) => {
+            let generation = cache.generation;
+            (&mut cache.overlay, generation)
+        }
+        _ => (&mut temporary, 0),
+    };
+    overlay.update(
+        gfa,
+        graph,
+        layout,
+        selected_path,
+        selected_walk,
+        show_containments,
+        generation,
+    );
+    let overlay = &*overlay;
+    let to_screen = params.to_screen(viewport);
+    let feather = 1.0 / painter.pixels_per_point().max(0.1);
+    let view = params.view_bounds(viewport, 12.0);
+    let mut mesh = MeshBuilder::new(feather);
 
     if show_containments {
-        let stroke = Stroke::new(1.5, containment_color.gamma_multiply(0.85));
-        for containment in &gfa.containments {
-            let Some(&container_node) = graph.seg_to_node.get(&containment.container) else {
-                continue;
-            };
-            let Some(&contained_node) = graph.seg_to_node.get(&containment.contained) else {
-                continue;
-            };
-            if container_node >= layout.num_nodes() || contained_node >= layout.num_nodes() {
+        let color = CONTAINMENT_COLOR.gamma_multiply(0.85);
+        for containment in &overlay.containments {
+            let a = layout.point_at_fraction(containment.container as usize, containment.fraction);
+            let b = overlay::entry(
+                layout,
+                overlay::Step {
+                    node: containment.contained,
+                    reverse: containment.strand == Strand::Reverse,
+                    jump_next: false,
+                    gap_before: false,
+                },
+            );
+            let bounds = [
+                a[0].min(b[0]),
+                a[1].min(b[1]),
+                a[0].max(b[0]),
+                a[1].max(b[1]),
+            ];
+            if !intersects(&bounds, &view) {
                 continue;
             }
-
-            let container_len = gfa
-                .segments
-                .get(containment.container)
-                .map_or(1, |segment| segment.length.max(1));
-            // GFA1 defines C.Pos on the container in its forward
-            // sequence orientation, before ContainerOrient is applied.
-            let fraction = (containment.position as f32 / container_len as f32).clamp(0.0, 1.0);
-
-            let source = world_to_screen(
-                layout.point_at_fraction(container_node, fraction),
-                viewport,
-                params,
-            );
-            let target = world_to_screen(
-                oriented_entry(layout, contained_node, containment.contained_strand),
-                viewport,
-                params,
-            );
-            if !viewport.intersects(Rect::from_two_pos(source, target).expand(4.0)) {
-                continue;
-            }
-
-            draw_dashed_segment_pattern(painter, source, target, stroke, 2.0, 4.0);
-            painter.circle_filled(source, 2.5, containment_color);
+            let (a, b) = (to_screen(a), to_screen(b));
+            mesh.dashed_line(a, b, 1.5, color, 2.0, 4.0);
+            mesh.dot(a, 2.5, CONTAINMENT_COLOR);
         }
     }
 
-    if let Some(path_index) = selected_path
-        && let Some(path) = gfa.paths.get(path_index)
-    {
-        let steps = gfa.path_steps(path);
-        draw_path_like_overlay(
-            painter,
-            viewport,
-            graph,
-            layout,
-            params,
-            steps.iter().map(|step| (step.segment, step.strand)),
-            path_color,
-            5.0,
+    for (track, color, width) in [
+        (&overlay.path, PATH_COLOR, 5.0),
+        (&overlay.walk, WALK_COLOR, 4.0),
+    ] {
+        draw_track(
+            &mut mesh, layout, params, &view, track, color, width, to_screen,
         );
-
-        for pair_index in 0..steps.len().saturating_sub(1) {
-            let from = steps[pair_index];
-            let to = steps[pair_index + 1];
-            let (Some(&from_node), Some(&to_node)) = (
-                graph.seg_to_node.get(&from.segment),
-                graph.seg_to_node.get(&to.segment),
-            ) else {
-                continue;
-            };
-            if from_node >= layout.num_nodes() || to_node >= layout.num_nodes() {
-                continue;
-            }
-            let a = world_to_screen(
-                oriented_exit(layout, from_node, from.strand),
-                viewport,
-                params,
-            );
-            let b = world_to_screen(oriented_entry(layout, to_node, to.strand), viewport, params);
-            let stroke = Stroke::new(3.0, path_color.gamma_multiply(0.9));
-            if matches!(from.connection_to_next, Some(PathConnection::Jump)) {
-                draw_dashed_segment(painter, a, b, stroke);
-            } else {
-                painter.line_segment([a, b], stroke);
-            }
-        }
     }
-
-    if let Some(walk_index) = selected_walk
-        && let Some(walk) = gfa.walks.get(walk_index)
-    {
-        let steps = gfa.walk_steps(walk);
-        draw_path_like_overlay(
-            painter,
-            viewport,
-            graph,
-            layout,
-            params,
-            steps.iter().map(|step| (step.segment, step.strand)),
-            walk_color,
-            4.0,
-        );
-
-        for pair in steps.windows(2) {
-            let from = pair[0];
-            let to = pair[1];
-            let (Some(&from_node), Some(&to_node)) = (
-                graph.seg_to_node.get(&from.segment),
-                graph.seg_to_node.get(&to.segment),
-            ) else {
-                continue;
-            };
-            if from_node >= layout.num_nodes() || to_node >= layout.num_nodes() {
-                continue;
-            }
-            let a = world_to_screen(
-                oriented_exit(layout, from_node, from.strand),
-                viewport,
-                params,
-            );
-            let b = world_to_screen(oriented_entry(layout, to_node, to.strand), viewport, params);
-            painter.line_segment([a, b], Stroke::new(2.5, walk_color.gamma_multiply(0.85)));
-        }
+    if !mesh.is_empty() {
+        painter.add(egui::Shape::mesh(mesh.mesh));
     }
 
     draw_overlay_legend(
@@ -764,124 +1064,88 @@ pub fn draw_gfa_overlays(
         selected_path,
         selected_walk,
         show_containments,
-        path_color,
-        walk_color,
-        containment_color,
         params,
     );
 }
 
+/// One continuous ribbon per run of consecutive visible steps; runs break at
+/// jumps (drawn dashed), filtered-out steps and culled chunks.
 #[allow(clippy::too_many_arguments)]
-fn draw_path_like_overlay<I>(
-    painter: &Painter,
-    viewport: Rect,
-    graph: &ViewGraph,
+fn draw_track(
+    mesh: &mut MeshBuilder,
     layout: &Layout,
     params: &RenderParams,
-    steps: I,
+    view: &Bounds,
+    track: &overlay::Track,
     color: Color32,
     width: f32,
-) where
-    I: Iterator<Item = (usize, Strand)>,
-{
-    for (segment, strand) in steps {
-        let Some(&node) = graph.seg_to_node.get(&segment) else {
-            continue;
-        };
-        if node >= layout.num_nodes() {
-            continue;
-        }
-        let points = layout.pts(node);
-        if points.len() < 2 {
-            continue;
-        }
-        let screen_points: Vec<Pos2> = match strand {
-            Strand::Forward => points
-                .iter()
-                .map(|&point| world_to_screen(point, viewport, params))
-                .collect(),
-            Strand::Reverse => points
-                .iter()
-                .rev()
-                .map(|&point| world_to_screen(point, viewport, params))
-                .collect(),
-        };
-        let mut min = screen_points[0];
-        let mut max = screen_points[0];
-        for point in &screen_points[1..] {
-            min.x = min.x.min(point.x);
-            min.y = min.y.min(point.y);
-            max.x = max.x.max(point.x);
-            max.y = max.y.max(point.y);
-        }
-        let bbox = Rect::from_min_max(min, max);
-        if !viewport.intersects(bbox.expand(width + 3.0)) {
-            continue;
-        }
-
-        painter.add(egui::Shape::line(
-            screen_points.clone(),
-            Stroke::new(width, color.gamma_multiply(0.86)),
-        ));
-
-        if params.zoom > 0.2 && screen_points.len() >= 2 {
-            let tip = *screen_points.last().unwrap();
-            let penult = screen_points[screen_points.len() - 2];
-            draw_arrow_tip(painter, penult, tip, width * 1.15, color);
-        }
-    }
-}
-
-#[inline]
-fn oriented_entry(layout: &Layout, node: usize, strand: Strand) -> [f32; 2] {
-    match strand {
-        Strand::Forward => layout.start(node),
-        Strand::Reverse => layout.end(node),
-    }
-}
-
-#[inline]
-fn oriented_exit(layout: &Layout, node: usize, strand: Strand) -> [f32; 2] {
-    match strand {
-        Strand::Forward => layout.end(node),
-        Strand::Reverse => layout.start(node),
-    }
-}
-
-#[inline]
-fn world_to_screen(world: [f32; 2], viewport: Rect, params: &RenderParams) -> Pos2 {
-    Pos2::new(
-        world[0] * params.zoom + params.pan.x + viewport.center().x,
-        world[1] * params.zoom + params.pan.y + viewport.center().y,
-    )
-}
-
-fn draw_dashed_segment_pattern(
-    painter: &Painter,
-    start: Pos2,
-    end: Pos2,
-    stroke: Stroke,
-    dash: f32,
-    gap: f32,
+    to_screen: impl Fn([f32; 2]) -> Pos2 + Copy,
 ) {
-    let delta = end - start;
-    let length = delta.length();
-    if length <= f32::EPSILON {
-        return;
+    let fill = color.gamma_multiply(0.9);
+    let mut run: Vec<Pos2> = Vec::new();
+    let mut arrows: Vec<(Pos2, Pos2)> = Vec::new();
+    let mut step_points_buffer = Vec::new();
+    let mut arrow_body = Vec::new();
+    let flush = |mesh: &mut MeshBuilder, run: &mut Vec<Pos2>| {
+        if run.len() >= 2 {
+            mesh.ribbon(run, width * 0.5, fill, true, true);
+        }
+        run.clear();
+    };
+    let mut previous_end: Option<usize> = None;
+    for range in track.visible_ranges(view) {
+        if previous_end != Some(range.start) {
+            flush(mesh, &mut run);
+        }
+        previous_end = Some(range.end);
+        for index in range {
+            let step = track.steps[index];
+            if step.gap_before {
+                flush(mesh, &mut run);
+            }
+            step_points_buffer.clear();
+            step_points(layout, step, to_screen, &mut step_points_buffer);
+            for &point in &step_points_buffer {
+                if run
+                    .last()
+                    .is_none_or(|last: &Pos2| last.distance_sq(point) >= 0.25)
+                {
+                    run.push(point);
+                }
+            }
+            if params.zoom > 0.2 && step_points_buffer.len() >= 2 {
+                let length: f32 = step_points_buffer
+                    .windows(2)
+                    .map(|pair| pair[0].distance(pair[1]))
+                    .sum();
+                if length > width * 6.0 {
+                    arrow_body.clear();
+                    arrows.push(split_arrow(
+                        &step_points_buffer,
+                        width * 2.2,
+                        &mut arrow_body,
+                    ));
+                }
+            }
+            if step.jump_next
+                && let Some(&next) = track.steps.get(index + 1)
+            {
+                let from = *run
+                    .last()
+                    .unwrap_or(&to_screen(overlay::entry(layout, step)));
+                flush(mesh, &mut run);
+                let to = to_screen(overlay::entry(layout, next));
+                mesh.dashed_line(from, to, width * 0.7, fill, 6.0, 4.0);
+            }
+        }
     }
-    let direction = delta / length;
-    let mut offset = 0.0_f32;
-    while offset < length {
-        let dash_end = (offset + dash).min(length);
-        painter.line_segment(
-            [start + direction * offset, start + direction * dash_end],
-            stroke,
-        );
-        offset += dash + gap;
+    flush(mesh, &mut run);
+    for (base, tip) in arrows {
+        let axis = (tip - base).normalized();
+        mesh.arrow_tip(base, vec2(-axis.y, axis.x), width * 1.15, tip, color);
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn draw_overlay_legend(
     painter: &Painter,
     viewport: Rect,
@@ -889,9 +1153,6 @@ fn draw_overlay_legend(
     selected_path: Option<usize>,
     selected_walk: Option<usize>,
     show_containments: bool,
-    path_color: Color32,
-    walk_color: Color32,
-    containment_color: Color32,
     params: &RenderParams,
 ) {
     let mut entries: Vec<(Color32, String)> = Vec::new();
@@ -899,26 +1160,26 @@ fn draw_overlay_legend(
         && let Some(path) = gfa.paths.get(index)
     {
         entries.push((
-            path_color,
-            format!("Path: {}", truncate_overlay_label(&path.name, 38)),
+            PATH_COLOR,
+            format!("Path: {}", truncate_label(&path.name, 38)),
         ));
     }
     if let Some(index) = selected_walk
         && let Some(walk) = gfa.walks.get(index)
     {
         entries.push((
-            walk_color,
+            WALK_COLOR,
             format!(
                 "Walk: {} / h{} / {}",
-                truncate_overlay_label(&walk.sample_id, 18),
+                truncate_label(&walk.sample_id, 18),
                 walk.haplotype_index,
-                truncate_overlay_label(&walk.sequence_id, 18)
+                truncate_label(&walk.sequence_id, 18)
             ),
         ));
     }
     if show_containments && !gfa.containments.is_empty() {
         entries.push((
-            containment_color,
+            CONTAINMENT_COLOR,
             format!("Containments: {}", gfa.containments.len()),
         ));
     }
@@ -926,9 +1187,14 @@ fn draw_overlay_legend(
         return;
     }
 
+    // Stack above the colour legend, which owns the bottom-left corner.
+    let bottom =
+        legend_rect(viewport, params).map_or(viewport.bottom() - 10.0, |rect| rect.top() - 8.0);
     let line_height = 17.0_f32;
-    let origin =
-        viewport.left_bottom() + Vec2::new(10.0, -(10.0 + line_height * entries.len() as f32));
+    let origin = Pos2::new(
+        viewport.left() + 10.0,
+        bottom - line_height * entries.len() as f32,
+    );
     for (row, (color, label)) in entries.into_iter().enumerate() {
         let y = origin.y + row as f32 * line_height;
         painter.line_segment(
@@ -948,17 +1214,225 @@ fn draw_overlay_legend(
     }
 }
 
-fn truncate_overlay_label(value: &str, max_chars: usize) -> String {
-    let mut chars = value.chars();
-    let prefix: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{prefix}…")
-    } else {
-        prefix
+/// Description of the active colour scale, shared by the canvas legend and
+/// figure export. `None` in uniform mode.
+pub(crate) struct LegendSpec {
+    pub(crate) title: &'static str,
+    pub(crate) low: String,
+    pub(crate) high: String,
+    pub(crate) background: Color32,
+    ramp: fn(f32, Color32) -> Color32,
+}
+
+impl LegendSpec {
+    pub(crate) fn color(&self, t: f32) -> Color32 {
+        (self.ramp)(t, self.background)
     }
 }
 
-/// Hit-test: returns the node index under the given screen point.
+fn depth_range(params: &RenderParams) -> (f32, f32) {
+    let min = params.min_depth_color.max(0.1);
+    (min, params.max_depth_color.max(min + 1.0))
+}
+
+fn length_range(params: &RenderParams) -> (f32, f32) {
+    let min = params.min_length_color.max(1.0);
+    (min, params.max_length_color.max(min + 1.0))
+}
+
+fn format_value(value: f32) -> String {
+    if value >= 100.0 {
+        format!("{value:.0}")
+    } else if value >= 10.0 {
+        format!("{value:.1}")
+    } else {
+        format!("{value:.2}")
+    }
+}
+
+pub(crate) fn legend_spec(params: &RenderParams) -> Option<LegendSpec> {
+    let (title, low, high, ramp): (_, _, _, fn(f32, Color32) -> Color32) = match params.color_mode {
+        ColorMode::Depth => {
+            let (min, max) = depth_range(params);
+            (
+                "Depth (log scale)",
+                format!("{}×", format_value(min)),
+                format!("{}×", format_value(max)),
+                depth_color_on,
+            )
+        }
+        ColorMode::ReadCount => {
+            let (min, max) = depth_range(params);
+            (
+                "Read count (log scale)",
+                format_value(min),
+                format_value(max),
+                depth_color_on,
+            )
+        }
+        ColorMode::Length => {
+            let (min, max) = length_range(params);
+            (
+                "Length (log scale)",
+                format_bp(min.round() as usize),
+                format_bp(max.round() as usize),
+                length_color_on,
+            )
+        }
+        ColorMode::Uniform => return None,
+    };
+    Some(LegendSpec {
+        title,
+        low,
+        high,
+        background: params.canvas_background,
+        ramp,
+    })
+}
+
+const LEGEND_SIZE: Vec2 = Vec2::new(190.0, 50.0);
+
+/// Screen rectangle of the on-canvas colour legend (bottom-left).
+pub(crate) fn legend_rect(viewport: Rect, params: &RenderParams) -> Option<Rect> {
+    if viewport.width() < 260.0 || viewport.height() < 160.0 {
+        return None;
+    }
+    legend_spec(params)?;
+    Some(Rect::from_min_size(
+        Pos2::new(
+            viewport.left() + 10.0,
+            viewport.bottom() - 10.0 - LEGEND_SIZE.y,
+        ),
+        LEGEND_SIZE,
+    ))
+}
+
+/// Compact colour legend; `missing` adds a swatch for segments without data.
+pub(crate) fn draw_color_legend(
+    painter: &Painter,
+    viewport: Rect,
+    params: &RenderParams,
+    missing: bool,
+) {
+    let (Some(rect), Some(spec)) = (legend_rect(viewport, params), legend_spec(params)) else {
+        return;
+    };
+    let foreground = params.canvas_foreground;
+    painter.rect_filled(rect, 6.0, params.canvas_background.gamma_multiply(0.9));
+    painter.rect_stroke(
+        rect,
+        6.0,
+        Stroke::new(1.0, foreground.gamma_multiply(0.25)),
+        egui::StrokeKind::Inside,
+    );
+    let inner = rect.shrink2(vec2(10.0, 7.0));
+    painter.text(
+        inner.left_top(),
+        egui::Align2::LEFT_TOP,
+        spec.title,
+        FontId::proportional(11.0),
+        foreground,
+    );
+    if missing {
+        let swatch = Rect::from_min_size(
+            Pos2::new(inner.right() - 46.0, inner.top() + 2.0),
+            Vec2::splat(9.0),
+        );
+        painter.rect_filled(swatch, 2.0, params.missing_color);
+        painter.text(
+            Pos2::new(swatch.right() + 4.0, inner.top()),
+            egui::Align2::LEFT_TOP,
+            "no data",
+            FontId::proportional(10.0),
+            foreground.gamma_multiply(0.8),
+        );
+    }
+    let bar = Rect::from_min_size(
+        Pos2::new(inner.left(), inner.top() + 16.0),
+        vec2(inner.width(), 8.0),
+    );
+    let steps = 48;
+    let mut mesh = egui::Mesh::default();
+    for step in 0..=steps {
+        let t = step as f32 / steps as f32;
+        let x = egui::lerp(bar.x_range(), t);
+        let color = spec.color(t);
+        mesh.colored_vertex(Pos2::new(x, bar.top()), color);
+        mesh.colored_vertex(Pos2::new(x, bar.bottom()), color);
+        if step > 0 {
+            let i = step as u32 * 2;
+            mesh.add_triangle(i - 2, i - 1, i);
+            mesh.add_triangle(i - 1, i + 1, i);
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
+    for (text, align, x) in [
+        (&spec.low, egui::Align2::LEFT_TOP, bar.left()),
+        (&spec.high, egui::Align2::RIGHT_TOP, bar.right()),
+    ] {
+        painter.text(
+            Pos2::new(x, bar.bottom() + 3.0),
+            align,
+            text,
+            FontId::proportional(10.0),
+            foreground.gamma_multiply(0.85),
+        );
+    }
+}
+
+/// Hover card with the full segment name and its values.
+pub(crate) fn draw_hover_card(
+    painter: &Painter,
+    viewport: Rect,
+    pointer: Pos2,
+    node: &NodeInfo,
+    params: &RenderParams,
+) {
+    let mut text = format!("{}\nLength  {}", node.name, format_bp(node.length));
+    text.push_str(&match node.depth {
+        Some(depth) => format!("\nDepth  {}×", format_value(depth as f32)),
+        None => "\nDepth  —".to_string(),
+    });
+    text.push_str(&match node.read_count {
+        Some(count) => format!("\nReads  {count}"),
+        None => "\nReads  —".to_string(),
+    });
+    let galley = painter.layout(
+        text,
+        FontId::proportional(11.5),
+        params.canvas_foreground,
+        320.0,
+    );
+    let size = galley.size() + vec2(16.0, 12.0);
+    let mut min = pointer + vec2(16.0, 18.0);
+    if min.x + size.x > viewport.right() - 4.0 {
+        min.x = pointer.x - 12.0 - size.x;
+    }
+    if min.y + size.y > viewport.bottom() - 4.0 {
+        min.y = pointer.y - 12.0 - size.y;
+    }
+    let rect = Rect::from_min_size(min, size);
+    painter.rect_filled(rect, 6.0, params.canvas_background.gamma_multiply(0.95));
+    painter.rect_stroke(
+        rect,
+        6.0,
+        Stroke::new(1.0, params.canvas_foreground.gamma_multiply(0.35)),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(rect.min + vec2(8.0, 6.0), galley, params.canvas_foreground);
+}
+
+fn node_distance(points: &[[f32; 2]], screen: Pos2, to_screen: impl Fn([f32; 2]) -> Pos2) -> f32 {
+    if points.len() == 1 {
+        return to_screen(points[0]).distance(screen);
+    }
+    points
+        .windows(2)
+        .map(|pair| distance_to_segment(screen, to_screen(pair[0]), to_screen(pair[1])))
+        .fold(f32::MAX, f32::min)
+}
+
+/// Hit-test: returns the node index under the given screen point (O(N)).
 pub fn hit_test_node(
     screen: Pos2,
     viewport: Rect,
@@ -966,63 +1440,60 @@ pub fn hit_test_node(
     layout: &Layout,
     params: &RenderParams,
 ) -> Option<usize> {
-    let transform = |world: [f32; 2]| -> Pos2 {
-        Pos2::new(
-            world[0] * params.zoom + params.pan.x + viewport.center().x,
-            world[1] * params.zoom + params.pan.y + viewport.center().y,
-        )
-    };
-
-    let half_h = (8.0 * params.node_scale * params.zoom.sqrt()).clamp(1.5, 40.0) + 4.0;
-    let num_nodes = layout.num_nodes();
+    let to_screen = params.to_screen(viewport);
+    let tolerance = params.half_width() + 4.0;
     let mut best: Option<(usize, f32)> = None;
+    for ni in 0..graph.nodes.len().min(layout.num_nodes()) {
+        let distance = node_distance(layout.pts(ni), screen, to_screen);
+        if distance <= tolerance && best.is_none_or(|(_, d)| distance < d) {
+            best = Some((ni, distance));
+        }
+    }
+    best.map(|(ni, _)| ni)
+}
 
-    for (ni, _node) in graph.nodes.iter().enumerate() {
-        if ni >= num_nodes {
+/// Same result as [`hit_test_node`], using the cache's spatial index.
+pub fn hit_test_node_cached(
+    screen: Pos2,
+    viewport: Rect,
+    graph: &ViewGraph,
+    layout: &Layout,
+    params: &RenderParams,
+    cache: Option<&RenderCache>,
+) -> Option<usize> {
+    let Some(cache) = cache.filter(|cache| cache.is_compatible(graph, layout)) else {
+        return hit_test_node(screen, viewport, graph, layout, params);
+    };
+    let to_screen = params.to_screen(viewport);
+    let tolerance = params.half_width() + 4.0;
+    let zoom = params.zoom.max(1e-9);
+    let offset = params.pan + viewport.center().to_vec2();
+    let world = [(screen.x - offset.x) / zoom, (screen.y - offset.y) / zoom];
+    let radius = (tolerance + 1.0) / zoom;
+    let query = [
+        world[0] - radius,
+        world[1] - radius,
+        world[0] + radius,
+        world[1] + radius,
+    ];
+    let mut candidates = Vec::new();
+    cache.query_nodes(&query, &mut candidates);
+    candidates.sort_unstable();
+    let mut best: Option<(usize, f32)> = None;
+    for &ni in &candidates {
+        let ni = ni as usize;
+        if ni >= layout.num_nodes() {
             continue;
         }
-
-        let pts = layout.pts(ni);
-        // Check distance from click to every segment of the polyline chain.
-        let mut min_dist = f32::MAX;
-        for pair in pts.windows(2) {
-            let a = transform(pair[0]);
-            let b = transform(pair[1]);
-            let d = distance_to_segment(screen, a, b);
-            if d < min_dist {
-                min_dist = d;
-            }
-        }
-        if pts.len() == 1 {
-            min_dist = transform(pts[0]).distance(screen);
-        }
-        if min_dist <= half_h && best.is_none_or(|(_, d)| min_dist < d) {
-            best = Some((ni, min_dist));
+        let distance = node_distance(layout.pts(ni), screen, to_screen);
+        if distance <= tolerance && best.is_none_or(|(_, d)| distance < d) {
+            best = Some((ni, distance));
         }
     }
     best.map(|(ni, _)| ni)
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
-
-/// Draws a small arrowhead at `tip` pointing from `penult` → `tip`.
-fn draw_arrow_tip(painter: &Painter, penult: Pos2, tip: Pos2, half_h: f32, color: Color32) {
-    let dir = tip - penult;
-    let len = dir.length();
-    if len < 1.0 {
-        return;
-    }
-    let norm = dir / len;
-    let perp = Vec2::new(-norm.y, norm.x);
-    let arrow_len = (half_h * 1.6).min(len * 0.8);
-    let arrow_w = half_h * 0.9;
-    let base = tip - norm * arrow_len;
-    painter.add(egui::Shape::convex_polygon(
-        vec![tip, base + perp * arrow_w, base - perp * arrow_w],
-        color,
-        Stroke::NONE,
-    ));
-}
 
 /// Shortest distance from point `p` to line segment `[a, b]`.
 fn distance_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
@@ -1035,42 +1506,24 @@ fn distance_to_segment(p: Pos2, a: Pos2, b: Pos2) -> f32 {
     (a + ab * t).distance(p)
 }
 
+fn log_position(value: f32, (min, max): (f32, f32)) -> f32 {
+    ((value.max(min).ln() - min.ln()) / (max.ln() - min.ln())).clamp(0.0, 1.0)
+}
+
 fn node_color(node: &NodeInfo, params: &RenderParams) -> Color32 {
+    let background = params.canvas_background;
     match params.color_mode {
-        ColorMode::Depth => {
-            let Some(d) = node.depth else {
-                return params.missing_color;
-            };
-            let d = d as f32;
-            let min_val = params.min_depth_color.max(0.1);
-            let max_val = params.max_depth_color.max(min_val + 1.0);
-            let val = d.max(min_val);
-            let t = ((val.ln() - min_val.ln()) / (max_val.ln() - min_val.ln())).clamp(0.0, 1.0);
-            depth_colormap(t)
-        }
-        ColorMode::Length => {
-            let min_val = params.min_length_color.max(1.0);
-            let max_val = params.max_length_color.max(min_val + 1.0);
-            let val = (node.length as f32).max(min_val);
-            let t = if max_val > min_val {
-                ((val.log2() - min_val.log2()) / (max_val.log2() - min_val.log2())).clamp(0.0, 1.0)
-            } else {
-                0.5
-            };
-            length_colormap(t)
-        }
-        ColorMode::Uniform => Color32::from_rgb(70, 130, 200),
-        ColorMode::ReadCount => {
-            let Some(rc) = node.read_count else {
-                return params.missing_color;
-            };
-            let rc = rc as f32;
-            let min_val = params.min_depth_color.max(0.1);
-            let max_val = params.max_depth_color.max(min_val + 1.0);
-            let val = rc.max(min_val);
-            let t = ((val.ln() - min_val.ln()) / (max_val.ln() - min_val.ln())).clamp(0.0, 1.0);
-            depth_colormap(t)
-        }
+        ColorMode::Depth => node.depth.map_or(params.missing_color, |depth| {
+            depth_color_on(log_position(depth as f32, depth_range(params)), background)
+        }),
+        ColorMode::Length => length_color_on(
+            log_position(node.length as f32, length_range(params)),
+            background,
+        ),
+        ColorMode::Uniform => colormap::uniform_color_on(background),
+        ColorMode::ReadCount => node.read_count.map_or(params.missing_color, |count| {
+            depth_color_on(log_position(count as f32, depth_range(params)), background)
+        }),
     }
 }
 
@@ -1079,36 +1532,15 @@ pub fn color_for_node(node: &NodeInfo, params: &RenderParams) -> Color32 {
     node_color(node, params)
 }
 
-fn depth_colormap(t: f32) -> Color32 {
-    // Blue → Cyan → Green → Yellow → Red
-    let (r, g, b) = if t < 0.25 {
-        let s = t * 4.0;
-        (0.0, s, 1.0)
-    } else if t < 0.5 {
-        let s = (t - 0.25) * 4.0;
-        (0.0, 1.0, 1.0 - s)
-    } else if t < 0.75 {
-        let s = (t - 0.5) * 4.0;
-        (s, 1.0, 0.0)
-    } else {
-        let s = (t - 0.75) * 4.0;
-        (1.0, 1.0 - s, 0.0)
-    };
-    Color32::from_rgb((r * 220.0) as u8, (g * 220.0) as u8, (b * 220.0) as u8)
-}
-
-fn length_colormap(t: f32) -> Color32 {
-    let r = (t * 200.0) as u8;
-    let b = ((1.0 - t) * 200.0) as u8;
-    Color32::from_rgb(r, 80, b)
-}
-
+/// Depth/read-count ramp for dark canvases (the default Graphite theme).
+/// Use [`depth_color_on`] with the canvas background for other themes.
 pub fn depth_color_for_legend(t: f32) -> Color32 {
-    depth_colormap(t)
+    depth_color_on(t, RenderParams::default().canvas_background)
 }
 
+/// Length ramp for dark canvases; see [`length_color_on`] for light themes.
 pub fn length_color_for_legend(t: f32) -> Color32 {
-    length_colormap(t)
+    length_color_on(t, RenderParams::default().canvas_background)
 }
 
 pub fn format_bp(bp: usize) -> String {
@@ -1124,7 +1556,6 @@ pub fn format_bp(bp: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
 
     fn graph(n: usize, visual_len: f32) -> ViewGraph {
         ViewGraph {
@@ -1181,15 +1612,24 @@ mod tests {
         output
     }
 
+    fn mesh_extent(output: &egui::FullOutput) -> f32 {
+        output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Mesh(mesh) => Some(mesh.calc_bounds()),
+                _ => None,
+            })
+            .map(|bounds| bounds.width().max(bounds.height()))
+            .fold(0.0, f32::max)
+    }
+
     #[test]
     fn long_contig_keeps_geometry_at_extreme_zoom() {
         let graph = graph(1, 1_000_000.0);
         let layout = Layout::new_with_graph(&graph);
         let output = paint(&graph, &layout, 0.00005);
-        assert!(output.shapes.iter().any(|s| match &s.shape {
-            egui::Shape::Path(path) => path.points.last().unwrap().distance(path.points[0]) > 40.0,
-            _ => false,
-        }));
+        assert!(mesh_extent(&output) > 40.0);
     }
 
     #[test]
@@ -1198,37 +1638,247 @@ mod tests {
         let mut layout = Layout::new_with_graph(&graph);
         layout.positions.fill([0.0, 0.0]);
         let output = paint(&graph, &layout, 0.01);
-        assert!(output.shapes.len() < 10);
+        let vertices: usize = output
+            .shapes
+            .iter()
+            .map(|shape| match &shape.shape {
+                egui::Shape::Mesh(mesh) => mesh.vertices.len(),
+                _ => 0,
+            })
+            .sum();
+        assert!(vertices < 40, "{vertices}");
     }
 
     #[test]
     fn overview_edges_keep_longest_and_spatially_distinct_links() {
-        let endpoints = [
-            ([45.0, 50.0], [55.0, 50.0]),
-            ([40.0, 50.0], [60.0, 50.0]),
-            ([45.0, 60.0], [55.0, 60.0]),
-            ([50.0, 45.0], [50.0, 55.0]),
+        let bounds = [
+            [45.0, 50.0, 55.0, 50.0],
+            [40.0, 50.0, 60.0, 50.0],
+            [45.0, 60.0, 55.0, 60.0],
+            [50.0, 45.0, 50.0, 55.0],
         ];
         assert_eq!(
-            overview_edge_representatives(&endpoints, [0.0, 0.0], [100.0, 100.0]),
+            overview_edge_representatives(&bounds, [0.0, 0.0, 100.0, 100.0]),
             vec![1, 2, 3]
         );
     }
 
+    fn random_layout(n: usize, seed: u64) -> (ViewGraph, Layout) {
+        let mut graph = graph(n, 60.0);
+        for i in 1..n {
+            graph.edges.push(EdgeInfo {
+                from: i - 1,
+                from_strand: Strand::Forward,
+                to: i,
+                to_strand: if i % 3 == 0 {
+                    Strand::Reverse
+                } else {
+                    Strand::Forward
+                },
+                kind: if i % 7 == 0 {
+                    EdgeKind::Jump {
+                        distance: None,
+                        shortcut: false,
+                    }
+                } else {
+                    EdgeKind::Link
+                },
+            });
+        }
+        let mut layout = Layout::new_with_graph(&graph);
+        let mut state = seed;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 40) as f32 / (1u64 << 24) as f32
+        };
+        for node in 0..n {
+            let (x, y) = (next() * 4000.0 - 2000.0, next() * 3000.0 - 1500.0);
+            let angle = next() * std::f32::consts::TAU;
+            let start = layout.node_pts_start[node];
+            for k in 0..layout.node_pts_count[node] {
+                layout.positions[start + k] = [
+                    x + angle.cos() * 15.0 * k as f32,
+                    y + angle.sin() * 15.0 * k as f32,
+                ];
+            }
+        }
+        (graph, layout)
+    }
+
+    #[test]
+    fn grid_culling_matches_brute_force_visible_set() {
+        let (graph, layout) = random_layout(3000, 0x1234_5678_9abc_def1);
+        let cache = RenderCache::new(&graph, &layout);
+        let selection = Selection::default();
+        for (zoom, pan) in [
+            (0.1, Vec2::ZERO),
+            (1.0, Vec2::new(300.0, -200.0)),
+            (4.0, Vec2::new(-2500.0, 1800.0)),
+            (0.5, Vec2::new(900.0, 400.0)),
+        ] {
+            let params = RenderParams {
+                zoom,
+                pan,
+                ..Default::default()
+            };
+            let viewport = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+            let view = params.view_bounds(viewport, 12.0);
+            let (mut cached, mut scanned) = (Vec::new(), Vec::new());
+            collect_nodes(
+                Some(&cache),
+                &graph,
+                &layout,
+                &selection,
+                &view,
+                false,
+                &mut cached,
+            );
+            collect_nodes(
+                None,
+                &graph,
+                &layout,
+                &selection,
+                &view,
+                false,
+                &mut scanned,
+            );
+            assert_eq!(cached, scanned);
+            cached.clear();
+            scanned.clear();
+            collect_edges(
+                Some(&cache),
+                &graph,
+                &layout,
+                &selection,
+                &view,
+                false,
+                &mut cached,
+            );
+            collect_edges(
+                None,
+                &graph,
+                &layout,
+                &selection,
+                &view,
+                false,
+                &mut scanned,
+            );
+            assert_eq!(cached, scanned);
+        }
+    }
+
+    #[test]
+    fn incremental_updates_keep_culling_exact() {
+        let (graph, mut layout) = random_layout(2000, 0xfeed_beef_1234_5678);
+        let mut cache = RenderCache::new(&graph, &layout);
+        let moved: Vec<usize> = (100..160).collect();
+        for &node in &moved {
+            let start = layout.node_pts_start[node];
+            for k in 0..layout.node_pts_count[node] {
+                layout.positions[start + k][0] += 1800.0;
+            }
+        }
+        cache.update_nodes(&graph, &layout, &moved);
+        let selection = Selection::default();
+        let view = [-500.0, -500.0, 900.0, 700.0];
+        let (mut cached, mut scanned) = (Vec::new(), Vec::new());
+        collect_nodes(
+            Some(&cache),
+            &graph,
+            &layout,
+            &selection,
+            &view,
+            false,
+            &mut cached,
+        );
+        collect_nodes(
+            None,
+            &graph,
+            &layout,
+            &selection,
+            &view,
+            false,
+            &mut scanned,
+        );
+        assert_eq!(cached, scanned);
+        cached.clear();
+        scanned.clear();
+        collect_edges(
+            Some(&cache),
+            &graph,
+            &layout,
+            &selection,
+            &view,
+            false,
+            &mut cached,
+        );
+        collect_edges(
+            None,
+            &graph,
+            &layout,
+            &selection,
+            &view,
+            false,
+            &mut scanned,
+        );
+        assert_eq!(cached, scanned);
+    }
+
+    #[test]
+    fn cached_hit_test_matches_brute_force() {
+        let (graph, layout) = random_layout(1500, 0x0bad_cafe_dead_beef);
+        let cache = RenderCache::new(&graph, &layout);
+        let viewport = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let mut state = 99u32;
+        for zoom in [0.05, 0.4, 1.0, 3.0] {
+            let params = RenderParams {
+                zoom,
+                ..Default::default()
+            };
+            let mut hits = 0;
+            for _ in 0..500 {
+                state = state.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                let x = (state >> 8) as f32 / (1u32 << 24) as f32 * 1280.0;
+                state = state.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                let y = (state >> 8) as f32 / (1u32 << 24) as f32 * 720.0;
+                let point = Pos2::new(x, y);
+                let brute = hit_test_node(point, viewport, &graph, &layout, &params);
+                let fast =
+                    hit_test_node_cached(point, viewport, &graph, &layout, &params, Some(&cache));
+                assert_eq!(brute, fast);
+                hits += usize::from(brute.is_some());
+            }
+            assert!(hits > 0 || zoom < 0.1);
+        }
+    }
+
     #[test]
     fn cached_canvas_matches_uncached_geometry_at_detail_zoom() {
-        let mut graph = graph(3, 100.0);
-        graph.edges.push(crate::graph::EdgeInfo {
-            from: 0,
-            from_strand: Strand::Forward,
-            to: 1,
-            to_strand: Strand::Forward,
-            kind: EdgeKind::Link,
-        });
-        let layout = Layout::new_with_graph(&graph);
+        let (graph, layout) = random_layout(400, 42);
         let cache = RenderCache::new(&graph, &layout);
-        let uncached = paint(&graph, &layout, 1.0);
-        let cached = paint_with_cache(&graph, &layout, 1.0, Some(&cache));
-        assert_eq!(cached.shapes, uncached.shapes);
+        for zoom in [0.3, 1.0, 2.5] {
+            let uncached = paint(&graph, &layout, zoom);
+            let cached = paint_with_cache(&graph, &layout, zoom, Some(&cache));
+            assert_eq!(cached.shapes, uncached.shapes);
+        }
+    }
+
+    #[test]
+    fn legend_spec_reports_effective_range() {
+        let params = RenderParams {
+            min_depth_color: 0.0,
+            max_depth_color: 50.0,
+            ..Default::default()
+        };
+        let spec = legend_spec(&params).unwrap();
+        assert_eq!((spec.low.as_str(), spec.high.as_str()), ("0.10×", "50.0×"));
+        assert!(spec.title.contains("log"));
+        let uniform = RenderParams {
+            color_mode: ColorMode::Uniform,
+            ..Default::default()
+        };
+        assert!(legend_spec(&uniform).is_none());
     }
 }

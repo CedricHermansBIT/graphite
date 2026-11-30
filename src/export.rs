@@ -11,7 +11,9 @@ use std::{fs::File, io::BufWriter, path::Path};
 use crate::gfa::{GfaGraph, GfaVersion};
 use crate::graph::{EdgeKind, ViewGraph};
 use crate::layout::Layout;
-use crate::render::{RenderParams, color_for_node};
+use crate::render::{
+    LabelPlacer, MAX_LABEL_CHARS, RenderParams, color_for_node, legend_spec, truncate_label,
+};
 use crate::selection::Selection;
 
 /// Export selected node sequences to a FASTA file.
@@ -420,23 +422,29 @@ fn render_svg_impl(
         );
     }
 
-    if params.show_labels {
-        for (index, node) in graph.nodes.iter().enumerate() {
-            if index >= layout.num_nodes() {
-                continue;
-            }
-            let (x, y) = figure.point(layout.center(index));
-            if !figure.contains((x, y)) {
-                continue;
-            }
-            output.push_str(&format!(
-                "<text x=\"{x:.2}\" y=\"{y:.2}\" text-anchor=\"middle\" dominant-baseline=\"central\" font-family=\"sans-serif\" font-size=\"11\" fill=\"{}\">{}</text>\n",
-                svg_color(params.canvas_foreground, 255),
-                escape_xml(&node.name)
-            ));
-        }
+    let definitions = egui::FontDefinitions::default();
+    let font = figure_font(&definitions)?;
+    let legend = figure_legend(graph, params, &figure);
+    for label in place_figure_labels(graph, layout, params, &figure, &font, legend.as_ref()) {
+        output.push_str(&format!(
+            "<rect x=\"{:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"{:.2}\" rx=\"3\" fill=\"{}\" fill-opacity=\"0.8\"/>\n<text x=\"{:.2}\" y=\"{:.2}\" text-anchor=\"middle\" dominant-baseline=\"central\" font-family=\"sans-serif\" font-size=\"{:.1}\" fill=\"{}\">{}</text>\n",
+            label.rect.min.x,
+            label.rect.min.y,
+            label.rect.width(),
+            label.rect.height(),
+            svg_color(params.canvas_background, 255),
+            label.rect.center().x,
+            label.rect.center().y,
+            label.size,
+            svg_color(params.canvas_foreground, 255),
+            escape_xml(&label.text)
+        ));
     }
-    output.push_str("</g>\n</svg>\n");
+    output.push_str("</g>\n");
+    if let Some(legend) = &legend {
+        append_svg_legend(&mut output, legend, params);
+    }
+    output.push_str("</svg>\n");
     Ok(output)
 }
 
@@ -647,30 +655,20 @@ fn render_png_impl(
         );
     }
 
-    if params.show_labels {
-        let definitions = egui::FontDefinitions::default();
-        let font_name = definitions
-            .families
-            .get(&egui::FontFamily::Proportional)
-            .and_then(|fonts| fonts.first())
-            .ok_or_else(|| anyhow::anyhow!("No bundled font available for figure labels"))?;
-        let data = &definitions.font_data[font_name];
-        let font = FontRef::try_from_slice(&data.font)?;
-        for (index, node) in graph.nodes.iter().enumerate() {
-            if index >= layout.num_nodes() {
-                continue;
-            }
-            let center = figure.point(layout.center(index));
-            if figure.contains(center) {
-                draw_png_label(
-                    &mut image,
-                    &font,
-                    &node.name,
-                    center,
-                    params.canvas_foreground,
-                );
-            }
-        }
+    let definitions = egui::FontDefinitions::default();
+    let font = figure_font(&definitions)?;
+    let legend = figure_legend(graph, params, &figure);
+    for label in place_figure_labels(graph, layout, params, &figure, &font, legend.as_ref()) {
+        fill_png_rect(&mut image, label.rect, params.canvas_background, 204);
+        draw_png_text(
+            &mut image,
+            &font,
+            &label.text,
+            label.size,
+            (label.rect.center().x, label.rect.center().y),
+            true,
+            params.canvas_foreground,
+        );
     }
     // Preserve the requested crop when output and viewport aspect ratios differ.
     if options.world_bounds.is_some() {
@@ -685,6 +683,10 @@ fn render_png_impl(
                 *pixel = background;
             }
         }
+    }
+
+    if let Some(legend) = &legend {
+        draw_png_legend(&mut image, &font, legend, params);
     }
 
     Ok(image)
@@ -1205,33 +1207,50 @@ fn draw_png_arrow(
         .ceil()
         .max(0.0)
         .min(image.height() as f32) as u32;
+    // 4×4 supersampling gives the arrow edges the same anti-aliasing as lines.
     for y in min_y..max_y {
         for x in min_x..max_x {
-            let mut negative = false;
-            let mut positive = false;
-            for i in 0..3 {
-                let a = vertices[i];
-                let b = vertices[(i + 1) % 3];
-                let cross =
-                    (x as f32 + 0.5 - a.0) * (b.1 - a.1) - (y as f32 + 0.5 - a.1) * (b.0 - a.0);
-                negative |= cross < 0.0;
-                positive |= cross > 0.0;
+            let mut inside = 0u32;
+            for sample in 0..16 {
+                let sx = x as f32 + 0.125 + 0.25 * (sample % 4) as f32;
+                let sy = y as f32 + 0.125 + 0.25 * (sample / 4) as f32;
+                let mut negative = false;
+                let mut positive = false;
+                for i in 0..3 {
+                    let a = vertices[i];
+                    let b = vertices[(i + 1) % 3];
+                    let cross = (sx - a.0) * (b.1 - a.1) - (sy - a.1) * (b.0 - a.0);
+                    negative |= cross < 0.0;
+                    positive |= cross > 0.0;
+                }
+                inside += u32::from(!(negative && positive));
             }
-            if !(negative && positive) {
-                image.put_pixel(x, y, Rgba([color.r(), color.g(), color.b(), 255]));
+            if inside > 0 {
+                let blend = inside as f32 / 16.0;
+                let pixel = image.get_pixel_mut(x, y);
+                for (channel, value) in [color.r(), color.g(), color.b()].into_iter().enumerate() {
+                    pixel.0[channel] = (pixel.0[channel] as f32 * (1.0 - blend)
+                        + value as f32 * blend)
+                        .round() as u8;
+                }
             }
         }
     }
 }
 
-fn draw_png_label(
-    image: &mut ImageBuffer<Rgba<u8>, Vec<u8>>,
-    font: &FontRef<'_>,
-    text: &str,
-    center: (f32, f32),
-    color: Color32,
-) {
-    let scaled = font.as_scaled(11.0);
+fn figure_font(definitions: &egui::FontDefinitions) -> Result<FontRef<'_>> {
+    let font_name = definitions
+        .families
+        .get(&egui::FontFamily::Proportional)
+        .and_then(|fonts| fonts.first())
+        .ok_or_else(|| anyhow::anyhow!("No bundled font available for figure labels"))?;
+    Ok(FontRef::try_from_slice(
+        &definitions.font_data[font_name].font,
+    )?)
+}
+
+fn text_width(font: &FontRef<'_>, size: f32, text: &str) -> f32 {
+    let scaled = font.as_scaled(size);
     let mut width = 0.0;
     let mut previous = None;
     for ch in text.chars() {
@@ -1242,15 +1261,326 @@ fn draw_png_label(
         width += scaled.h_advance(id);
         previous = Some(id);
     }
-    let mut x = center.0 - width * 0.5;
-    let baseline = center.1 + (scaled.ascent() + scaled.descent()) * 0.5;
-    previous = None;
+    width
+}
+
+/// Figure scale relative to a 1600-pixel short side (at least 1).
+fn figure_ui_scale(figure: &FigureTransform) -> f32 {
+    (figure.width.min(figure.height) / 1600.0).clamp(1.0, 4.0)
+}
+
+struct FigureLabel {
+    text: String,
+    size: f32,
+    rect: egui::Rect,
+}
+
+struct FigureLegend {
+    rect: egui::Rect,
+    scale: f32,
+    title: &'static str,
+    low: String,
+    high: String,
+    stops: Vec<Color32>,
+    missing: bool,
+}
+
+fn figure_legend(
+    graph: &ViewGraph,
+    params: &RenderParams,
+    figure: &FigureTransform,
+) -> Option<FigureLegend> {
+    let spec = legend_spec(params)?;
+    let scale = figure_ui_scale(figure);
+    let size = egui::vec2(200.0, 52.0) * scale;
+    let margin = 16.0 * scale;
+    if figure.width < size.x * 2.0 || figure.height < size.y * 3.0 {
+        return None;
+    }
+    let missing = match params.color_mode {
+        crate::filter::ColorMode::Depth => graph.nodes.iter().any(|node| node.depth.is_none()),
+        crate::filter::ColorMode::ReadCount => {
+            graph.nodes.iter().any(|node| node.read_count.is_none())
+        }
+        _ => false,
+    };
+    Some(FigureLegend {
+        rect: egui::Rect::from_min_size(
+            egui::pos2(figure.clip[0] + margin, figure.clip[3] - margin - size.y),
+            size,
+        ),
+        scale,
+        title: spec.title,
+        stops: (0..=32)
+            .map(|step| spec.color(step as f32 / 32.0))
+            .collect(),
+        low: spec.low,
+        high: spec.high,
+        missing,
+    })
+}
+
+/// Greedy decluttered labels, longest on-figure segments first; the same
+/// placement rules as the canvas.
+fn place_figure_labels(
+    graph: &ViewGraph,
+    layout: &Layout,
+    params: &RenderParams,
+    figure: &FigureTransform,
+    font: &FontRef<'_>,
+    legend: Option<&FigureLegend>,
+) -> Vec<FigureLabel> {
+    if !params.show_labels {
+        return Vec::new();
+    }
+    let scale = figure_ui_scale(figure);
+    let size = 11.0 * scale;
+    let clearance = node_width(params) * 0.5;
+    let mut candidates: Vec<(f32, usize, (f32, f32))> = Vec::new();
+    for index in 0..graph.nodes.len().min(layout.num_nodes()) {
+        let points: Vec<(f32, f32)> = layout.pts(index).iter().map(|&p| figure.point(p)).collect();
+        let length: f32 = points
+            .windows(2)
+            .map(|pair| (pair[1].0 - pair[0].0).hypot(pair[1].1 - pair[0].1))
+            .sum();
+        let anchor = if points.len() == 1 {
+            points[0]
+        } else {
+            let mut remaining = length * 0.5;
+            let mut anchor = points[points.len() / 2];
+            for pair in points.windows(2) {
+                let segment = (pair[1].0 - pair[0].0).hypot(pair[1].1 - pair[0].1);
+                if segment >= remaining && segment > 0.0 {
+                    let t = remaining / segment;
+                    anchor = (
+                        pair[0].0 + (pair[1].0 - pair[0].0) * t,
+                        pair[0].1 + (pair[1].1 - pair[0].1) * t,
+                    );
+                    break;
+                }
+                remaining -= segment;
+            }
+            anchor
+        };
+        // Single-point segments are labelled only in sparse figures.
+        let length = length.max(if points.len() == 1 { 1.0 } else { 0.0 });
+        if figure.contains(anchor) {
+            candidates.push((length, index, anchor));
+        }
+    }
+    candidates.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    let bounds = egui::Rect::from_min_max(
+        egui::pos2(figure.clip[0], figure.clip[1]),
+        egui::pos2(figure.clip[2], figure.clip[3]),
+    );
+    let mut placer = LabelPlacer::new(bounds, 4.0 * scale);
+    if let Some(legend) = legend {
+        placer.block(legend.rect.expand(4.0 * scale));
+    }
+    let mut labels = Vec::new();
+    for &(_, index, anchor) in candidates.iter().take(20_000) {
+        let text = truncate_label(&graph.nodes[index].name, MAX_LABEL_CHARS).into_owned();
+        let box_size = egui::vec2(
+            text_width(font, size, &text) + 8.0 * scale,
+            size * 1.35 + 2.0 * scale,
+        );
+        if let Some(rect) = placer.place_near(egui::pos2(anchor.0, anchor.1), box_size, clearance) {
+            labels.push(FigureLabel { text, size, rect });
+        }
+    }
+    labels
+}
+
+fn append_svg_legend(output: &mut String, legend: &FigureLegend, params: &RenderParams) {
+    let rect = legend.rect;
+    let s = legend.scale;
+    let foreground = svg_color(params.canvas_foreground, 255);
+    output.push_str(
+        "<defs><linearGradient id=\"graphite-legend\" x1=\"0\" x2=\"1\" y1=\"0\" y2=\"0\">",
+    );
+    for (index, color) in legend.stops.iter().enumerate() {
+        output.push_str(&format!(
+            "<stop offset=\"{:.4}\" stop-color=\"{}\"/>",
+            index as f32 / (legend.stops.len() - 1) as f32,
+            svg_color(*color, 255)
+        ));
+    }
+    output.push_str("</linearGradient></defs>\n");
+    output.push_str(&format!(
+        "<g font-family=\"sans-serif\" fill=\"{foreground}\"><rect x=\"{:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"{:.2}\" rx=\"{:.1}\" fill=\"{}\" fill-opacity=\"0.9\" stroke=\"{foreground}\" stroke-opacity=\"0.25\"/>\n",
+        rect.min.x,
+        rect.min.y,
+        rect.width(),
+        rect.height(),
+        6.0 * s,
+        svg_color(params.canvas_background, 255)
+    ));
+    let left = rect.min.x + 10.0 * s;
+    let right = rect.max.x - 10.0 * s;
+    output.push_str(&format!(
+        "<text x=\"{left:.2}\" y=\"{:.2}\" font-size=\"{:.1}\">{}</text>\n",
+        rect.min.y + 18.0 * s,
+        11.0 * s,
+        escape_xml(legend.title)
+    ));
+    if legend.missing {
+        output.push_str(&format!(
+            "<rect x=\"{:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"{:.2}\" rx=\"{:.1}\" fill=\"{}\"/><text x=\"{:.2}\" y=\"{:.2}\" font-size=\"{:.1}\">no data</text>\n",
+            right - 46.0 * s,
+            rect.min.y + 9.0 * s,
+            9.0 * s,
+            9.0 * s,
+            2.0 * s,
+            svg_color(params.missing_color, 255),
+            right - 33.0 * s,
+            rect.min.y + 17.5 * s,
+            10.0 * s
+        ));
+    }
+    output.push_str(&format!(
+        "<rect x=\"{left:.2}\" y=\"{:.2}\" width=\"{:.2}\" height=\"{:.2}\" fill=\"url(#graphite-legend)\"/>\n",
+        rect.min.y + 24.0 * s,
+        right - left,
+        8.0 * s
+    ));
+    for (text, anchor, x) in [(&legend.low, "start", left), (&legend.high, "end", right)] {
+        output.push_str(&format!(
+            "<text x=\"{x:.2}\" y=\"{:.2}\" font-size=\"{:.1}\" text-anchor=\"{anchor}\" fill-opacity=\"0.85\">{}</text>\n",
+            rect.min.y + 45.0 * s,
+            10.0 * s,
+            escape_xml(text)
+        ));
+    }
+    output.push_str("</g>\n");
+}
+
+fn fill_png_rect(
+    image: &mut ImageBuffer<Rgba<u8>, Vec<u8>>,
+    rect: egui::Rect,
+    color: Color32,
+    alpha: u8,
+) {
+    let blend = alpha as f32 / 255.0;
+    let x0 = rect.min.x.round().max(0.0) as u32;
+    let y0 = rect.min.y.round().max(0.0) as u32;
+    let x1 = (rect.max.x.round().max(0.0) as u32).min(image.width());
+    let y1 = (rect.max.y.round().max(0.0) as u32).min(image.height());
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let pixel = image.get_pixel_mut(x, y);
+            for (channel, value) in [color.r(), color.g(), color.b()].into_iter().enumerate() {
+                pixel.0[channel] =
+                    (pixel.0[channel] as f32 * (1.0 - blend) + value as f32 * blend).round() as u8;
+            }
+        }
+    }
+}
+
+fn draw_png_legend(
+    image: &mut ImageBuffer<Rgba<u8>, Vec<u8>>,
+    font: &FontRef<'_>,
+    legend: &FigureLegend,
+    params: &RenderParams,
+) {
+    let rect = legend.rect;
+    let s = legend.scale;
+    fill_png_rect(image, rect, params.canvas_background, 230);
+    let left = rect.min.x + 10.0 * s;
+    let right = rect.max.x - 10.0 * s;
+    let foreground = params.canvas_foreground;
+    draw_png_text(
+        image,
+        font,
+        legend.title,
+        11.0 * s,
+        (left, rect.min.y + 14.0 * s),
+        false,
+        foreground,
+    );
+    if legend.missing {
+        let swatch = egui::Rect::from_min_size(
+            egui::pos2(right - 46.0 * s, rect.min.y + 9.0 * s),
+            egui::Vec2::splat(9.0 * s),
+        );
+        fill_png_rect(image, swatch, params.missing_color, 255);
+        draw_png_text(
+            image,
+            font,
+            "no data",
+            10.0 * s,
+            (right - 33.0 * s, rect.min.y + 14.0 * s),
+            false,
+            foreground,
+        );
+    }
+    let bar = egui::Rect::from_min_max(
+        egui::pos2(left, rect.min.y + 24.0 * s),
+        egui::pos2(right, rect.min.y + 32.0 * s),
+    );
+    let columns = bar.width().round().max(1.0) as u32;
+    for column in 0..columns {
+        let t = column as f32 / (columns - 1).max(1) as f32;
+        let position = t * (legend.stops.len() - 1) as f32;
+        let index = (position as usize).min(legend.stops.len() - 2);
+        let fraction = position - index as f32;
+        let (a, b) = (legend.stops[index], legend.stops[index + 1]);
+        let mix = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * fraction).round() as u8;
+        let color = Color32::from_rgb(mix(a.r(), b.r()), mix(a.g(), b.g()), mix(a.b(), b.b()));
+        let x = bar.min.x + column as f32;
+        fill_png_rect(
+            image,
+            egui::Rect::from_min_max(egui::pos2(x, bar.min.y), egui::pos2(x + 1.0, bar.max.y)),
+            color,
+            255,
+        );
+    }
+    let low_y = rect.min.y + 41.0 * s;
+    draw_png_text(
+        image,
+        font,
+        &legend.low,
+        10.0 * s,
+        (left, low_y),
+        false,
+        foreground,
+    );
+    let high_width = text_width(font, 10.0 * s, &legend.high);
+    draw_png_text(
+        image,
+        font,
+        &legend.high,
+        10.0 * s,
+        (right - high_width, low_y),
+        false,
+        foreground,
+    );
+}
+
+/// Draw `text` vertically centred on `anchor.1`; horizontally centred on
+/// `anchor.0` when `centered`, otherwise starting there.
+fn draw_png_text(
+    image: &mut ImageBuffer<Rgba<u8>, Vec<u8>>,
+    font: &FontRef<'_>,
+    text: &str,
+    size: f32,
+    anchor: (f32, f32),
+    centered: bool,
+    color: Color32,
+) {
+    let scaled = font.as_scaled(size);
+    let mut x = if centered {
+        anchor.0 - text_width(font, size, text) * 0.5
+    } else {
+        anchor.0
+    };
+    let baseline = anchor.1 + (scaled.ascent() + scaled.descent()) * 0.5;
+    let mut previous = None;
     for ch in text.chars() {
         let id = scaled.glyph_id(ch);
         if let Some(previous) = previous {
             x += scaled.kern(previous, id);
         }
-        let glyph = id.with_scale_and_position(11.0, ab_glyph::point(x, baseline));
+        let glyph = id.with_scale_and_position(size, ab_glyph::point(x, baseline));
         if let Some(outlined) = font.outline_glyph(glyph) {
             let bounds = outlined.px_bounds();
             outlined.draw(|gx, gy, coverage| {
@@ -1358,6 +1688,9 @@ fn draw_dashed_line(
     }
 }
 
+/// Anti-aliased line with round caps: coverage from the exact distance to the
+/// segment, one pixel of falloff. Polylines drawn segment by segment get
+/// round joins for free.
 fn draw_line(
     image: &mut ImageBuffer<Rgba<u8>, Vec<u8>>,
     from: (f32, f32),
@@ -1366,29 +1699,76 @@ fn draw_line(
     alpha: u8,
     thickness: i32,
 ) {
-    let Some((from, to)) = clip_line(from, to, image.width(), image.height(), thickness as f32)
-    else {
+    let width = thickness.max(1) as f32;
+    let Some((from, to)) = clip_line(from, to, image.width(), image.height(), width + 2.0) else {
         return;
     };
-    let dx = to.0 - from.0;
-    let dy = to.1 - from.1;
-    let steps = dx.abs().max(dy.abs()).ceil() as usize;
-    for step in 0..=steps.max(1) {
-        let t = step as f32 / steps.max(1) as f32;
-        let x = (from.0 + dx * t).round() as i32;
-        let y = (from.1 + dy * t).round() as i32;
-        for oy in -thickness / 2..=thickness / 2 {
-            for ox in -thickness / 2..=thickness / 2 {
-                let px = x + ox;
-                let py = y + oy;
-                if px < 0 || py < 0 || px >= image.width() as i32 || py >= image.height() as i32 {
-                    continue;
-                }
-                let dst = image.get_pixel_mut(px as u32, py as u32);
-                let blend = alpha as f32 / 255.0;
-                dst.0[0] = (dst.0[0] as f32 * (1.0 - blend) + color.r() as f32 * blend) as u8;
-                dst.0[1] = (dst.0[1] as f32 * (1.0 - blend) + color.g() as f32 * blend) as u8;
-                dst.0[2] = (dst.0[2] as f32 * (1.0 - blend) + color.b() as f32 * blend) as u8;
+    let radius = width * 0.5;
+    let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+    let length_sq = dx * dx + dy * dy;
+    let opacity = alpha as f32 / 255.0;
+    let mut plot = |x: i64, y: i64| {
+        if x < 0 || y < 0 || x >= i64::from(image.width()) || y >= i64::from(image.height()) {
+            return;
+        }
+        let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+        let t = if length_sq > 1e-12 {
+            (((px - from.0) * dx + (py - from.1) * dy) / length_sq).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let distance = (px - from.0 - dx * t).hypot(py - from.1 - dy * t);
+        let coverage = (radius + 0.5 - distance).clamp(0.0, 1.0);
+        if coverage <= 0.0 {
+            return;
+        }
+        let blend = coverage * opacity;
+        let dst = image.get_pixel_mut(x as u32, y as u32);
+        for (channel, value) in [color.r(), color.g(), color.b()].into_iter().enumerate() {
+            dst.0[channel] =
+                (dst.0[channel] as f32 * (1.0 - blend) + value as f32 * blend).round() as u8;
+        }
+    };
+    // Walk the major axis; for each column/row visit the band across it once.
+    let steep = dy.abs() > dx.abs();
+    let (a0, a1, b0, slope) = if steep {
+        let (start, end) = if from.1 <= to.1 {
+            (from, to)
+        } else {
+            (to, from)
+        };
+        (
+            start.1,
+            end.1,
+            start.0,
+            if dy != 0.0 { dx / dy } else { 0.0 },
+        )
+    } else {
+        let (start, end) = if from.0 <= to.0 {
+            (from, to)
+        } else {
+            (to, from)
+        };
+        (
+            start.0,
+            end.0,
+            start.1,
+            if dx != 0.0 { dy / dx } else { 0.0 },
+        )
+    };
+    let reach = radius * (1.0 + slope * slope).sqrt() + 1.5;
+    let first = (a0 - radius - 1.0).floor() as i64;
+    let last = (a1 + radius + 1.0).ceil() as i64;
+    for major in first..=last {
+        let along = (major as f32 + 0.5).clamp(a0, a1);
+        let center = b0 + (along - a0) * slope;
+        let low = (center - reach).floor() as i64;
+        let high = (center + reach).ceil() as i64;
+        for minor in low..=high {
+            if steep {
+                plot(minor, major);
+            } else {
+                plot(major, minor);
             }
         }
     }
@@ -1723,8 +2103,8 @@ mod tests {
         let mut image = ImageBuffer::from_pixel(32, 32, Rgba([0, 0, 0, 255]));
         draw_line(
             &mut image,
-            (-1e9, 16.0),
-            (1e9, 16.0),
+            (-1e9, 16.5),
+            (1e9, 16.5),
             Color32::WHITE,
             255,
             1,
