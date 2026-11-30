@@ -650,7 +650,6 @@ impl WebApp {
                     && let Some(layout) = &mut self.layout
                 {
                     layout.drag_preview_to(target, physics_index);
-                    self.core.render_cache = None;
                 }
                 if grab.dragging {
                     ctx.request_repaint();
@@ -741,7 +740,6 @@ impl eframe::App for WebApp {
                     layout.step(view, &LayoutParams::default(), None);
                 }
                 if !layout.converged {
-                    self.core.render_cache = None;
                     ctx.request_repaint();
                 }
             }

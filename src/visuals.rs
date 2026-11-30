@@ -1,8 +1,106 @@
 use crate::{layout::Layout, ui::ThemePreset};
 use egui::{Color32, Context, Pos2, Rect, Vec2};
+use web_time::Instant;
 
-/// A sampled overview for very large assemblies. Sampling bounds the per-frame
-/// cost while retaining enough geometry to navigate dense graphs.
+const MINIMAP_MAX: Vec2 = Vec2::new(190.0, 130.0);
+const MINIMAP_MARGIN: f32 = 14.0;
+
+/// Screen rectangle of the minimap, or `None` when the canvas is too small.
+/// Fitting keeps graph content clear of this rectangle.
+pub fn minimap_rect(viewport: Rect) -> Option<Rect> {
+    let size = Vec2::new(
+        viewport.width().min(MINIMAP_MAX.x),
+        viewport.height().min(MINIMAP_MAX.y),
+    );
+    if size.x < 80.0 || size.y < 60.0 {
+        return None;
+    }
+    let max = viewport.max - Vec2::splat(MINIMAP_MARGIN);
+    Some(Rect::from_min_max(max - size, max))
+}
+
+/// Whether the minimap is collapsed (persisted in egui memory).
+pub fn minimap_hidden(ctx: &Context) -> bool {
+    ctx.data_mut(|data| *data.get_persisted_mut_or(egui::Id::new("graphite_minimap_hidden"), false))
+}
+
+fn set_minimap_hidden(ctx: &Context, hidden: bool) {
+    ctx.data_mut(|data| {
+        *data.get_persisted_mut_or(egui::Id::new("graphite_minimap_hidden"), false) = hidden
+    });
+}
+
+/// Rasterized thumbnail of the layout, rebuilt when the cached geometry
+/// generation changes (at most every 250 ms while geometry keeps changing).
+#[derive(Clone)]
+struct Thumbnail {
+    generation: u64,
+    size: [usize; 2],
+    built: Instant,
+    texture: egui::TextureHandle,
+    /// World → texture-pixel mapping: (scale, offset_x, offset_y).
+    scale: f32,
+    offset: [f32; 2],
+}
+
+fn rasterize(layout: &Layout, size: [usize; 2]) -> Option<(egui::ColorImage, f32, [f32; 2])> {
+    let mut low = [f32::INFINITY; 2];
+    let mut high = [f32::NEG_INFINITY; 2];
+    for &[x, y] in &layout.positions {
+        low = [low[0].min(x), low[1].min(y)];
+        high = [high[0].max(x), high[1].max(y)];
+    }
+    if !low[0].is_finite() || !high[0].is_finite() {
+        return None;
+    }
+    let (width, height) = (size[0] as f32, size[1] as f32);
+    let scale =
+        (width / (high[0] - low[0]).max(1.0)).min(height / (high[1] - low[1]).max(1.0)) * 0.92;
+    let offset = [
+        width * 0.5 - (low[0] + high[0]) * 0.5 * scale,
+        height * 0.5 - (low[1] + high[1]) * 0.5 * scale,
+    ];
+    let mut coverage = vec![0u16; size[0] * size[1]];
+    let mut plot = |x: f32, y: f32| {
+        if x >= 0.0 && y >= 0.0 && (x as usize) < size[0] && (y as usize) < size[1] {
+            let cell = &mut coverage[y as usize * size[0] + x as usize];
+            *cell = cell.saturating_add(1);
+        }
+    };
+    for node in 0..layout.num_nodes() {
+        let points = layout.pts(node);
+        let map = |p: [f32; 2]| (p[0] * scale + offset[0], p[1] * scale + offset[1]);
+        let mut previous = map(points[0]);
+        plot(previous.0, previous.1);
+        for &point in &points[1..] {
+            let next = map(point);
+            let steps = (next.0 - previous.0)
+                .abs()
+                .max((next.1 - previous.1).abs())
+                .ceil() as usize;
+            for step in 1..=steps.min(4096) {
+                let t = step as f32 / steps as f32;
+                plot(
+                    previous.0 + (next.0 - previous.0) * t,
+                    previous.1 + (next.1 - previous.1) * t,
+                );
+            }
+            previous = next;
+        }
+    }
+    let pixels = coverage
+        .into_iter()
+        .map(|count| {
+            let alpha = 1.0 - (-0.8 * count as f32).exp();
+            Color32::from_white_alpha((alpha * 255.0).round() as u8)
+        })
+        .collect();
+    Some((egui::ColorImage::new(size, pixels), scale, offset))
+}
+
+/// Cached overview of the whole layout in the bottom-right corner. Clicking
+/// or dragging returns the world position to centre; a small button
+/// collapses it. `generation` identifies the current layout geometry.
 pub fn draw_minimap(
     ui: &mut egui::Ui,
     viewport: Rect,
@@ -10,63 +108,100 @@ pub fn draw_minimap(
     zoom: f32,
     pan: Vec2,
     theme: ThemePreset,
+    generation: u64,
 ) -> Option<[f32; 2]> {
     if layout.positions.is_empty() {
         return None;
     }
-    let size = Vec2::new(viewport.width().min(190.0), viewport.height().min(130.0));
-    if size.x < 80.0 || size.y < 60.0 {
+    let rect = minimap_rect(viewport)?;
+    let ctx = ui.ctx().clone();
+    let foreground = theme.canvas_foreground();
+    if minimap_hidden(&ctx) {
+        let button = Rect::from_min_size(rect.max - Vec2::new(78.0, 22.0), Vec2::new(78.0, 22.0));
+        if ui
+            .put(
+                button,
+                egui::Button::new(egui::RichText::new("Overview").size(11.0)).small(),
+            )
+            .on_hover_text("Show the overview map")
+            .clicked()
+        {
+            set_minimap_hidden(&ctx, false);
+        }
         return None;
     }
-    let max = viewport.max - Vec2::splat(14.0);
-    let rect = Rect::from_min_max(max - size, max);
-    let step = (layout.positions.len() / 12_000).max(1);
-    let mut min_x = f32::INFINITY;
-    let mut max_x = f32::NEG_INFINITY;
-    let mut min_y = f32::INFINITY;
-    let mut max_y = f32::NEG_INFINITY;
-    for &[x, y] in layout.positions.iter().step_by(step) {
-        min_x = min_x.min(x);
-        max_x = max_x.max(x);
-        min_y = min_y.min(y);
-        max_y = max_y.max(y);
-    }
-    if !min_x.is_finite() {
-        return None;
-    }
-    let width = (max_x - min_x).max(1.0);
-    let height = (max_y - min_y).max(1.0);
-    let scale = (rect.width() / width).min(rect.height() / height) * 0.92;
-    let offset =
-        rect.center() - Vec2::new((min_x + max_x) * 0.5 * scale, (min_y + max_y) * 0.5 * scale);
+
+    let ppp = ctx.pixels_per_point();
+    let size = [
+        (rect.width() * ppp).round().max(1.0) as usize,
+        (rect.height() * ppp).round().max(1.0) as usize,
+    ];
+    let id = ui.id().with("assembly_minimap_texture");
+    let stored: Option<Thumbnail> = ctx.data(|data| data.get_temp(id));
+    let stale = stored.as_ref().is_none_or(|thumb| {
+        thumb.size != size
+            || (thumb.generation != generation && thumb.built.elapsed().as_millis() >= 250)
+    });
+    let thumbnail = if stale {
+        let (image, scale, offset) = rasterize(layout, size)?;
+        let thumb = match stored {
+            Some(mut thumb) => {
+                thumb.texture.set(image, egui::TextureOptions::LINEAR);
+                thumb.generation = generation;
+                thumb.size = size;
+                thumb.built = Instant::now();
+                thumb.scale = scale;
+                thumb.offset = offset;
+                thumb
+            }
+            None => Thumbnail {
+                generation,
+                size,
+                built: Instant::now(),
+                texture: ctx.load_texture("graphite-minimap", image, egui::TextureOptions::LINEAR),
+                scale,
+                offset,
+            },
+        };
+        ctx.data_mut(|data| data.insert_temp(id, thumb.clone()));
+        if thumb.generation != generation {
+            ctx.request_repaint();
+        }
+        thumb
+    } else {
+        let thumb = stored?;
+        if thumb.generation != generation {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
+        thumb
+    };
+
+    // Texture pixels → screen points.
+    let scale = thumbnail.scale / ppp;
+    let offset = rect.min.to_vec2() + Vec2::new(thumbnail.offset[0], thumbnail.offset[1]) / ppp;
     let to_map =
         |point: [f32; 2]| Pos2::new(point[0] * scale + offset.x, point[1] * scale + offset.y);
     let from_map = |point: Pos2| [(point.x - offset.x) / scale, (point.y - offset.y) / scale];
 
     let painter = ui.painter();
+    let background = theme.canvas_background();
     painter.rect_filled(
         rect,
         6.0,
-        Color32::from_rgba_unmultiplied(
-            theme.canvas_background().r(),
-            theme.canvas_background().g(),
-            theme.canvas_background().b(),
-            235,
-        ),
+        Color32::from_rgba_unmultiplied(background.r(), background.g(), background.b(), 235),
     );
     painter.rect_stroke(
         rect,
         6.0,
-        egui::Stroke::new(1.0, theme.canvas_foreground().gamma_multiply(0.55)),
+        egui::Stroke::new(1.0, foreground.gamma_multiply(0.55)),
         egui::StrokeKind::Inside,
     );
-    for &point in layout.positions.iter().step_by(step) {
-        painter.circle_filled(
-            to_map(point),
-            0.7,
-            theme.canvas_foreground().gamma_multiply(0.72),
-        );
-    }
+    painter.image(
+        thumbnail.texture.id(),
+        rect,
+        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+        foreground.gamma_multiply(0.9),
+    );
 
     let center = viewport.center();
     let visible_min = [
@@ -80,7 +215,7 @@ pub fn draw_minimap(
     painter.rect_stroke(
         Rect::from_two_pos(to_map(visible_min), to_map(visible_max)).intersect(rect),
         2.0,
-        egui::Stroke::new(1.5, Color32::from_rgb(255, 205, 70)),
+        egui::Stroke::new(1.5, theme.selection_color()),
         egui::StrokeKind::Inside,
     );
     painter.text(
@@ -88,7 +223,7 @@ pub fn draw_minimap(
         egui::Align2::LEFT_TOP,
         "Overview",
         egui::FontId::proportional(10.0),
-        theme.canvas_foreground().gamma_multiply(0.8),
+        foreground.gamma_multiply(0.8),
     );
 
     let response = ui.interact(
@@ -96,6 +231,20 @@ pub fn draw_minimap(
         ui.id().with("assembly_minimap"),
         egui::Sense::click_and_drag(),
     );
+    let close = Rect::from_min_size(rect.right_top() + Vec2::new(-20.0, 3.0), Vec2::splat(17.0));
+    if ui
+        .put(
+            close,
+            egui::Button::new(egui::RichText::new("–").size(11.0))
+                .small()
+                .frame(false),
+        )
+        .on_hover_text("Hide the overview map")
+        .clicked()
+    {
+        set_minimap_hidden(&ctx, true);
+        return None;
+    }
     if (response.clicked() || response.dragged()) && response.interact_pointer_pos().is_some() {
         return response.interact_pointer_pos().map(from_map);
     }

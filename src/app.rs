@@ -464,7 +464,6 @@ impl GfaApp {
                     layout_runner.set_attractor(attractor);
                     if let Some((position, physics_index)) = grab.target {
                         Arc::make_mut(layout_snapshot).drag_preview_to(position, physics_index);
-                        self.core.render_cache = None;
                     }
                 }
                 if grab.dragging {

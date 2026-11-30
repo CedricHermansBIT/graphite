@@ -17,14 +17,15 @@ use crate::{
     history::{History, PendingEdit},
     layout::Layout,
     render::{
-        RenderCache, RenderParams, draw_gfa_overlays, draw_graph, draw_graph_cached, hit_test_node,
+        FrameOptions, RenderCache, RenderParams, draw_color_legend, draw_gfa_overlays,
+        draw_graph_frame, draw_hover_card, hit_test_node_cached, legend_rect,
     },
     selection::Selection,
     ui::{
         DisplayOptions, OverlayAction, OverlayOptions, ThemePreset, component_table, display_panel,
         filter_panel, overlays_panel, selection_panel, stats_panel,
     },
-    visuals::{configure_style, draw_minimap},
+    visuals::{configure_style, draw_minimap, minimap_rect},
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -753,29 +754,46 @@ impl AppCore {
         let ctx = ui.ctx().clone();
         let viewport = response.rect;
         let painter = ui.painter_at(viewport);
-        painter.rect_filled(viewport, 0.0, self.display.theme.canvas_background());
+        let theme = self.display.theme;
+        painter.rect_filled(viewport, 0.0, theme.canvas_background());
 
+        // The drag preview may have moved the grabbed component since the
+        // start of the frame; bring the cache up to date before drawing.
+        self.refresh_render_cache(view, layout, true);
         let render_params = self.render_params();
-        if let Some(cache) = &self.render_cache {
-            draw_graph_cached(
-                &painter,
+
+        let pointer_busy =
+            ctx.input(|input| input.pointer.any_down()) || self.grabbed_phys.is_some();
+        let hover_pos = response
+            .hover_pos()
+            .filter(|_| !pointer_busy && response.hovered());
+        let hovered = hover_pos.and_then(|pointer| {
+            hit_test_node_cached(
+                pointer,
                 viewport,
                 view,
                 layout,
-                &self.selection,
                 &render_params,
-                cache,
-            );
-        } else {
-            draw_graph(
-                &painter,
-                viewport,
-                view,
-                layout,
-                &self.selection,
-                &render_params,
-            );
-        }
+                self.render_cache.as_ref(),
+            )
+        });
+
+        let mut reserved = Vec::with_capacity(2);
+        reserved.extend(legend_rect(viewport, &render_params));
+        reserved.extend(minimap_rect(viewport));
+        draw_graph_frame(
+            &painter,
+            viewport,
+            view,
+            layout,
+            &self.selection,
+            &render_params,
+            self.render_cache.as_ref(),
+            &FrameOptions {
+                hovered,
+                reserved: &reserved,
+            },
+        );
 
         draw_gfa_overlays(
             &painter,
@@ -787,6 +805,7 @@ impl AppCore {
             self.overlays.selected_path,
             self.overlays.selected_walk,
             self.overlays.show_containments,
+            self.render_cache.as_mut(),
         );
 
         if self.interaction_mode == InteractionMode::Select
@@ -795,30 +814,42 @@ impl AppCore {
             && let Some(current) = response.interact_pointer_pos()
         {
             let rect = Rect::from_two_pos(start, current);
+            let color = theme.selection_color();
+            painter.rect_filled(rect, 0.0, color.gamma_multiply(0.08));
             painter.rect_stroke(
                 rect,
                 0.0,
-                egui::Stroke::new(1.0, Color32::YELLOW),
+                egui::Stroke::new(1.0, color),
                 egui::StrokeKind::Inside,
-            );
-            painter.rect_filled(
-                rect,
-                0.0,
-                Color32::from_rgba_unmultiplied(255, 255, 100, 20),
             );
         }
 
-        painter.text(
-            viewport.min + Vec2::new(8.0, 8.0),
-            egui::Align2::LEFT_TOP,
-            match self.interaction_mode {
-                InteractionMode::Pan => "Mode: Pan  [P/S/G]",
-                InteractionMode::Select => "Mode: Select  [P/S/G, F=fit]",
-                InteractionMode::Grab => "Mode: Grab  [P/S/G] — drag a contig to move it",
-            },
-            egui::FontId::proportional(12.0),
-            self.display.theme.canvas_foreground().gamma_multiply(0.8),
-        );
+        // The toolbar shows the mode; only Select/Move get a subtle hint.
+        let hint = match self.interaction_mode {
+            InteractionMode::Pan => None,
+            InteractionMode::Select => Some("Select: click a segment or drag a box · Shift adds"),
+            InteractionMode::Grab => Some("Move: drag a segment"),
+        };
+        let mut text_y = viewport.top() + 8.0;
+        if let Some(hint) = hint {
+            painter.text(
+                Pos2::new(viewport.left() + 10.0, text_y),
+                egui::Align2::LEFT_TOP,
+                hint,
+                egui::FontId::proportional(11.0),
+                theme.canvas_foreground().gamma_multiply(0.55),
+            );
+            text_y += 18.0;
+        }
+        if layout_running && !layout.converged {
+            painter.text(
+                Pos2::new(viewport.left() + 10.0, text_y),
+                egui::Align2::LEFT_TOP,
+                format!("Layout running · iteration {}", layout.iteration),
+                egui::FontId::proportional(11.0),
+                theme.success_color(),
+            );
+        }
 
         if let Some(world) = self.grab_world.filter(|_| self.grabbed_phys.is_some()) {
             let center = viewport.center();
@@ -829,35 +860,36 @@ impl AppCore {
             painter.circle_stroke(
                 screen,
                 12.0,
-                egui::Stroke::new(2.0, self.display.theme.selection_color()),
+                egui::Stroke::new(2.0, theme.selection_color()),
             );
-            painter.circle_filled(screen, 4.0, self.display.theme.selection_color());
+            painter.circle_filled(screen, 4.0, theme.selection_color());
         }
 
-        if layout_running {
-            painter.text(
-                viewport.min + Vec2::new(8.0, 28.0),
-                egui::Align2::LEFT_TOP,
-                if layout.converged {
-                    "Layout settled".to_string()
-                } else {
-                    format!("Layout: iter {}", layout.iteration)
-                },
-                egui::FontId::proportional(11.0),
-                self.display.theme.success_color(),
-            );
-        }
+        let missing = self
+            .render_cache
+            .as_ref()
+            .is_some_and(|cache| cache.missing_values(&render_params.color_mode));
+        draw_color_legend(&painter, viewport, &render_params, missing);
 
-        if let Some(target) = draw_minimap(
-            ui,
-            viewport,
-            layout,
-            self.zoom,
-            self.pan,
-            self.display.theme,
-        ) {
+        let generation = self
+            .render_cache
+            .as_ref()
+            .map_or(0, RenderCache::generation);
+        if let Some(target) =
+            draw_minimap(ui, viewport, layout, self.zoom, self.pan, theme, generation)
+        {
             self.pan = Vec2::new(-target[0] * self.zoom, -target[1] * self.zoom);
             ctx.request_repaint();
+        }
+
+        if let (Some(pointer), Some(node)) = (hover_pos, hovered) {
+            draw_hover_card(
+                &painter,
+                viewport,
+                pointer,
+                &view.nodes[node],
+                &render_params,
+            );
         }
     }
 
@@ -940,9 +972,14 @@ impl AppCore {
             let click_pos = response.interact_pointer_pos().unwrap_or_default();
             let add = ctx.input(|input| input.modifiers.shift);
             let render_params = self.render_params();
-            if let Some(node_index) =
-                hit_test_node(click_pos, viewport, view, layout, &render_params)
-            {
+            if let Some(node_index) = hit_test_node_cached(
+                click_pos,
+                viewport,
+                view,
+                layout,
+                &render_params,
+                self.render_cache.as_ref(),
+            ) {
                 self.selection.select_node(node_index, add);
                 self.status_msg = format!("Selected: {}", view.nodes[node_index].name);
             } else if !add {
@@ -1022,8 +1059,15 @@ impl AppCore {
     ) -> Option<usize> {
         let world = (screen - viewport.center() - self.pan) / self.zoom;
         let render_params = self.render_params();
-        self.grabbed_phys = hit_test_node(screen, viewport, view, layout, &render_params)
-            .and_then(|node| layout.nearest_physics_point(node, [world.x, world.y]));
+        self.grabbed_phys = hit_test_node_cached(
+            screen,
+            viewport,
+            view,
+            layout,
+            &render_params,
+            self.render_cache.as_ref(),
+        )
+        .and_then(|node| layout.nearest_physics_point(node, [world.x, world.y]));
         if let Some(physics_index) = self.grabbed_phys {
             let position = layout.positions[physics_index];
             self.grab_offset = [position[0] - world.x, position[1] - world.y];
@@ -1048,6 +1092,51 @@ impl AppCore {
         self.grab_world = None;
     }
 
+    /// Viewport area in which fitted content stays clear of the canvas
+    /// chrome: either the right strip (minimap) plus the bottom legend band,
+    /// or the bottom band holding both, whichever allows the larger zoom.
+    fn fit_area(&self, viewport: Rect, width: f32, height: f32) -> Rect {
+        let legend = legend_rect(viewport, &self.render_params());
+        let minimap = minimap_rect(viewport);
+        let legend_band = legend.map_or(0.0, |rect| viewport.bottom() - rect.top() + 4.0);
+        let mut candidates = vec![viewport];
+        if let Some(minimap) = minimap {
+            let mut right = viewport;
+            right.max.x = minimap.left() - 6.0;
+            right.max.y -= legend_band;
+            let mut bottom = viewport;
+            bottom.max.y = minimap.top() - 6.0;
+            candidates = vec![right, bottom];
+        } else if legend_band > 0.0 {
+            let mut bottom = viewport;
+            bottom.max.y -= legend_band;
+            candidates = vec![bottom];
+        }
+        candidates
+            .into_iter()
+            .filter(|rect| rect.width() > 40.0 && rect.height() > 40.0)
+            .max_by(|a, b| {
+                let zoom = |r: &Rect| (r.width() / width).min(r.height() / height);
+                zoom(a).total_cmp(&zoom(b))
+            })
+            .unwrap_or(viewport)
+    }
+
+    fn fit_bounds(&mut self, min: [f32; 2], max: [f32; 2], viewport: Rect, fill: f32) {
+        let width = (max[0] - min[0]).max(1.0);
+        let height = (max[1] - min[1]).max(1.0);
+        let area = self.fit_area(viewport, width, height);
+        self.zoom = (area.width() * fill / width)
+            .min(area.height() * fill / height)
+            .clamp(0.00001, 1000.0);
+        // Centre the content in `area`, expressed relative to the viewport centre.
+        let shift = area.center() - viewport.center();
+        self.pan = Vec2::new(
+            shift.x - (min[0] + max[0]) * 0.5 * self.zoom,
+            shift.y - (min[1] + max[1]) * 0.5 * self.zoom,
+        );
+    }
+
     pub(crate) fn fit_to_layout(&mut self, layout: &Layout, viewport: Rect) {
         if layout.positions.is_empty() {
             return;
@@ -1061,14 +1150,7 @@ impl AppCore {
             min[1] = min[1].min(y);
             max[1] = max[1].max(y);
         }
-
-        self.zoom = (viewport.width() * 0.85 / (max[0] - min[0]).max(1.0))
-            .min(viewport.height() * 0.85 / (max[1] - min[1]).max(1.0))
-            .clamp(0.00001, 1000.0);
-        self.pan = Vec2::new(
-            -(min[0] + max[0]) * 0.5 * self.zoom,
-            -(min[1] + max[1]) * 0.5 * self.zoom,
-        );
+        self.fit_bounds(min, max, viewport, 0.9);
     }
 
     pub(crate) fn focus_layout_nodes(&mut self, layout: &Layout, nodes: &[usize], viewport: Rect) {
@@ -1088,15 +1170,17 @@ impl AppCore {
         if !min[0].is_finite() {
             return;
         }
-
-        let width = (max[0] - min[0]).max(80.0);
-        let height = (max[1] - min[1]).max(80.0);
-        self.zoom = (viewport.width() * 0.72 / width)
-            .min(viewport.height() * 0.72 / height)
-            .clamp(0.00001, 1000.0);
-        self.pan = Vec2::new(
-            -(min[0] + max[0]) * 0.5 * self.zoom,
-            -(min[1] + max[1]) * 0.5 * self.zoom,
+        // Small selections get at least 80 world units of context.
+        let center = [(min[0] + max[0]) * 0.5, (min[1] + max[1]) * 0.5];
+        let half = [
+            ((max[0] - min[0]) * 0.5).max(40.0),
+            ((max[1] - min[1]) * 0.5).max(40.0),
+        ];
+        self.fit_bounds(
+            [center[0] - half[0], center[1] - half[1]],
+            [center[0] + half[0], center[1] + half[1]],
+            viewport,
+            0.8,
         );
     }
 
@@ -1322,22 +1406,59 @@ impl AppCore {
         Ok(true)
     }
 
+    /// Keep the render cache in step with the layout:
+    /// - while a component is dragged, only its segments and links are
+    ///   updated (O(component)), including the release publish afterwards;
+    /// - while the layout runs, full rebuilds are throttled to ≤ 20% of the
+    ///   time (culling may briefly use slightly stale bounds);
+    /// - otherwise a new revision triggers a full rebuild.
+    ///
+    /// `allow_cache == false` signals a grab in progress from the frame's
+    /// start; the update then happens in `draw_canvas_contents`, after the
+    /// drag preview has moved the component.
     pub(crate) fn refresh_render_cache(
         &mut self,
         view: &ViewGraph,
         layout: &Layout,
         allow_cache: bool,
     ) {
-        if allow_cache && layout.converged {
-            if self
-                .render_cache
-                .as_ref()
-                .is_none_or(|cache| cache.revision != layout.revision())
-            {
-                self.render_cache = Some(RenderCache::new(view, layout));
-            }
-        } else {
+        if layout.positions.is_empty() {
             self.render_cache = None;
+            return;
+        }
+        let Some(cache) = self
+            .render_cache
+            .as_mut()
+            .filter(|cache| cache.is_compatible(view, layout))
+        else {
+            self.render_cache = Some(RenderCache::new(view, layout));
+            return;
+        };
+        if !allow_cache {
+            return;
+        }
+        if let Some(physics) = self.grabbed_phys {
+            let node = layout
+                .node_pts_start
+                .partition_point(|&start| start <= physics)
+                .saturating_sub(1);
+            let nodes = cache.component_of(view, node);
+            cache.update_nodes(view, layout, &nodes);
+        } else if cache.revision != layout.revision() {
+            if let Some(nodes) = cache.last_drag_component().filter(|_| layout.converged) {
+                // The worker's publish after a release only moved the dragged
+                // component.
+                cache.update_nodes(view, layout, &nodes);
+                cache.forget_drag_component();
+            } else if layout.converged || cache.rebuild_due() {
+                self.render_cache = Some(RenderCache::new(view, layout));
+                return;
+            } else {
+                cache.forget_drag_component();
+            }
+        }
+        if cache.needs_rebuild() && self.grabbed_phys.is_none() {
+            self.render_cache = Some(RenderCache::new(view, layout));
         }
     }
 
