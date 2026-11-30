@@ -749,7 +749,13 @@ pub(crate) fn draw_graph_frame(
     // --- Segments ---
     ids.clear();
     collect_nodes(cache, graph, layout, selection, &view, overview, &mut ids);
+    // Like road casings on a map: every rim is drawn before any fill, so
+    // touching or overlapping segments merge into one outlined band instead
+    // of leaving rim slivers ("whiskers") at each junction. Selected and
+    // hovered segments get their own rim + fill layer on top.
+    let mut base_rim = MeshBuilder::new(feather);
     let mut base = MeshBuilder::new(feather);
+    let mut top_rim = MeshBuilder::new(feather);
     let mut top = MeshBuilder::new(feather);
     let mut occupied_dots = DotCells::new(viewport);
     let mut screen = Vec::new();
@@ -777,10 +783,10 @@ pub(crate) fn draw_graph_frame(
         if dimmed {
             fill = dim(fill, params.canvas_background);
         }
-        let mesh = if is_selected || is_hovered {
-            &mut top
+        let (rim_mesh, mesh) = if is_selected || is_hovered {
+            (&mut top_rim, &mut top)
         } else {
-            &mut base
+            (&mut base_rim, &mut base)
         };
 
         let extent = (screen_max.x - screen_min.x).max(screen_max.y - screen_min.y);
@@ -861,13 +867,13 @@ pub(crate) fn draw_graph_frame(
             let first = body[0];
             let direction = (body[1] - first).normalized();
             body[0] = first - direction * border_width;
-            let normal = mesh.ribbon(&body, half_h + border_width, border, true, !has_arrow);
+            let normal = rim_mesh.ribbon(&body, half_h + border_width, border, true, !has_arrow);
             body[0] = first;
             if has_arrow && let Some(normal) = normal {
                 let length = arrow_base.distance(tip).max(1e-3);
                 let slant = (length * length + half_h * half_h).sqrt();
                 let axis = (tip - arrow_base) / length;
-                mesh.arrow_tip(
+                rim_mesh.arrow_tip(
                     arrow_base,
                     normal,
                     half_h + border_width * slant / length,
@@ -898,7 +904,7 @@ pub(crate) fn draw_graph_frame(
             });
         }
     }
-    for mesh in [base, top] {
+    for mesh in [base_rim, base, top_rim, top] {
         if !mesh.is_empty() {
             painter.add(egui::Shape::mesh(mesh.mesh));
         }
@@ -1611,6 +1617,35 @@ mod tests {
             })
             .map(|bounds| bounds.width().max(bounds.height()))
             .fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn rims_are_painted_beneath_every_fill() {
+        // Chains of short segments used to leave rim slivers ("whiskers")
+        // where one segment's rim was painted over its neighbour's fill.
+        let graph = graph(3, 100.0);
+        let layout = Layout::new_with_graph(&graph);
+        let output = paint(&graph, &layout, 2.0);
+        let meshes: Vec<&egui::Mesh> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Mesh(mesh) => Some(mesh.as_ref()),
+                _ => None,
+            })
+            .collect();
+        let fill = RenderParams::default().missing_color;
+        let opaque = |mesh: &egui::Mesh| {
+            mesh.vertices
+                .iter()
+                .map(|vertex| vertex.color)
+                .filter(|color| color.a() == 255)
+                .collect::<std::collections::HashSet<_>>()
+        };
+        assert_eq!(meshes.len(), 2, "one rim layer and one fill layer");
+        assert_eq!(opaque(meshes[0]), [rim(fill)].into_iter().collect());
+        assert!(opaque(meshes[1]).contains(&fill));
+        assert!(!opaque(meshes[1]).contains(&rim(fill)));
     }
 
     #[test]
