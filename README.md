@@ -197,13 +197,14 @@ The corpus includes commit-pinned Bandage/vg fixtures and real assembler-produce
 | Action | Input |
 | --- | --- |
 | Pan | Middle-mouse drag, or `P` then left drag |
-| Zoom | Scroll wheel or touchpad pinch |
+| Zoom | Scroll wheel (forward zooms in) or touchpad pinch; **Settings → Invert scroll zoom** reverses the wheel |
 | Select a segment | `S` then left click |
-| Add to selection | `Shift` + click |
+| Add to selection | `Shift` or `Ctrl`/`Cmd` + click or drag |
 | Rubber-band select | `S` then left drag |
 | Move a segment | `G` then drag it |
 | Fit the graph | `F` |
 | Switch modes | `P` pan, `S` select, `G` move |
+| Hide/show both side panels | `H` or **View → Hide side panels** |
 | Focus a component | Click its row in the Components browser |
 | Focus a path/walk | Select it in **GFA overlays**, then click **Focus** |
 | Select path/walk segments | Select it in **GFA overlays**, then click **Select segments** |
@@ -247,14 +248,17 @@ recent file paths separately; it does not automatically save a graph session.
 
 ## Filters, display, and components
 
-The left sidebar controls what is visible:
+The left sidebar is a stack of collapsible blocks (their open state is remembered):
 
-- **Segments** filters names, length, and depth/coverage range.
-- **Components** filters topology (**circular**, **linear**, or **branched**) and component size.
-- **Order & limit** determines which components appear first and can cap the view to the first N matching components.
-- **Appearance** controls colours, labels, edge opacity, scale, and coverage colour range.
+- **Appearance** controls colours, labels, edge opacity and scale, and shows the colour legend. Depth and read-count colours use a log scale; **Fit scale to visible data** maps the 2nd–98th percentile of the visible segments onto the colour ramp so a few outliers do not flatten it, and the legend prints the range actually used. If the visible graph has no values for the chosen colour mode (for example depth in a graph without depth tags), segments are drawn in a uniform colour and the panel says so; the choice is kept for other graphs.
+- **Filters → Segments** filters names, length and depth/coverage range. Every optional limit is a checkbox plus a value. Length fields accept units (`1500`, `1.5k`, `2 Mbp`, `3G`) and drag in proportional steps.
+- **Filters → Components** filters topology (**circular**, **linear**, or **branched**) and component size.
+- **Filters → Top N components** ranks components and can keep only the first N; this rebuilds the graph.
+- **GFA overlays** and **Assembly** statistics follow.
 
-The right sidebar contains the paged Components browser and selected-segment details. Selecting a component row selects every segment in it and centers the canvas on that component.
+The right sidebar contains the Components browser and selected-segment details. Click a column heading to sort the table instantly (this does not change the graph); type `#12` or `12` to find the component ranked 12, or `circular`/`linear`/`branched`. Selecting a component row selects every segment in it and centers the canvas on that component. Press `H` to hide both sidebars for a full-width canvas.
+
+With no graph loaded, the canvas offers **Open GFA…**, **Open example graph** and (on desktop) recent files. Graph and session files can also be dropped onto the window.
 
 ## Export
 
@@ -348,6 +352,11 @@ web toolchain is pinned to `nightly-2026-09-20`; install it with `rust-src` and 
 ./scripts/build-web.sh
 python3 scripts/serve-web.py
 ```
+
+If `wasm-opt` from [binaryen](https://github.com/WebAssembly/binaryen) is on `PATH`, the build
+script also runs `wasm-opt -O3` with the threads and bulk-memory features (about 17% smaller);
+otherwise it prints a notice and skips that step. The page shows a loading indicator with download
+progress while the WebAssembly module downloads and compiles.
 
 Open <http://localhost:8080>. The server sends `Cross-Origin-Opener-Policy: same-origin`
 and `Cross-Origin-Embedder-Policy: require-corp`; production hosting needs those same

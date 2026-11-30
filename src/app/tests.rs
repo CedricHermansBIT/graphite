@@ -65,7 +65,7 @@ fn session_round_trip_restores_geometry_view_selection_and_rejects_changed_sourc
     app.core.display.theme = ThemePreset::Paper;
     app.core.zoom = 2.5;
     app.core.pan = Vec2::new(31.0, -14.0);
-    app.core.selection.nodes.insert(0);
+    app.core.selection.select_node(0, false);
     app.core.overlays.selected_path = Some(0);
     let session = directory.path().join("view.graphite.json");
     app.start_output(session.clone(), OutputKind::Session);
@@ -307,4 +307,230 @@ fn movement_undo_redo_restores_exact_positions() {
     {
         assert_eq!(layout_snapshot.positions, changed);
     }
+}
+
+#[test]
+fn legend_reports_the_effective_render_range() {
+    use crate::filter::ColorMode;
+    let directory = tempfile::tempdir().unwrap();
+    let context = Context::default();
+    let mut app = loaded_app(&context, directory.path());
+    app.core.display.color_mode = ColorMode::Depth;
+    app.core.display.auto_color_scale = true;
+    let params = app.core.render_params();
+    let legend = app.core.legend_info();
+    assert_eq!(legend.mode, ColorMode::Depth);
+    assert!(legend.fitted);
+    assert_eq!(
+        legend.range,
+        (params.min_depth_color, params.max_depth_color)
+    );
+    // Example depths span 5×–82×, not the 0×–100× manual defaults.
+    assert_ne!(legend.range, (0.0, 100.0));
+    assert!(
+        legend.range.0 >= 5.0 && legend.range.1 <= 82.0,
+        "{:?}",
+        legend.range
+    );
+
+    app.core.display.auto_color_scale = false;
+    app.core.display.min_depth_color = 2.0;
+    app.core.display.max_depth_color = 40.0;
+    let legend = app.core.legend_info();
+    assert!(!legend.fitted);
+    assert_eq!(legend.range, (2.0, 40.0));
+    assert_eq!(
+        crate::ui::legend_labels(&legend).unwrap(),
+        ["2.0×".to_string(), "8.9×".to_string(), "40×".to_string()]
+    );
+}
+
+#[test]
+fn color_mode_without_data_renders_uniform_and_keeps_preference() {
+    use crate::filter::ColorMode;
+    let directory = tempfile::tempdir().unwrap();
+    let context = Context::default();
+    let path = directory.path().join("plain.gfa");
+    std::fs::write(&path, "S\ta\tACGT\nS\tb\tACGTACGT\nL\ta\t+\tb\t+\t0M\n").unwrap();
+    let mut app = empty_app(&context);
+    app.start_load(path);
+    settle(&mut app, &context);
+    app.core.display.color_mode = ColorMode::Depth;
+    assert_eq!(app.core.render_params().color_mode, ColorMode::Uniform);
+    let legend = app.core.legend_info();
+    assert_eq!(legend.unavailable, Some(ColorMode::Depth));
+    assert_eq!(app.core.display.color_mode, ColorMode::Depth);
+    app.core.display.color_mode = ColorMode::ReadCount;
+    assert_eq!(app.core.render_params().color_mode, ColorMode::Uniform);
+    app.core.display.color_mode = ColorMode::Length;
+    assert_eq!(app.core.render_params().color_mode, ColorMode::Length);
+    assert_eq!(app.core.legend_info().unavailable, None);
+}
+
+#[test]
+fn percentile_ranges_ignore_outliers() {
+    use crate::app_core::robust_log_range;
+    let mut values: Vec<f32> = (1..=100).map(|v| v as f32).collect();
+    values.push(1.0e9);
+    values.push(0.0);
+    let (lo, hi) = robust_log_range(values).unwrap();
+    assert!((1.0..4.0).contains(&lo), "{lo}");
+    assert!((90.0..=100.0).contains(&hi), "{hi}");
+    assert_eq!(robust_log_range(Vec::new()), None);
+    assert_eq!(robust_log_range(vec![0.0, 0.0]), Some((0.0, 1.0)));
+    assert_eq!(
+        robust_log_range(vec![7.0; 10]).map(|r| r.1 > r.0),
+        Some(true)
+    );
+    // Small graphs keep their full range.
+    let (lo, hi) = robust_log_range(vec![5.0, 50.0]).unwrap();
+    assert!(
+        (lo - 5.0).abs() < 1.5 && (hi - 50.0).abs() < 8.0,
+        "{lo} {hi}"
+    );
+}
+
+#[test]
+fn shift_and_command_extend_the_selection() {
+    use crate::app_core::is_additive_selection;
+    use egui::Modifiers;
+    assert!(!is_additive_selection(Modifiers::NONE));
+    assert!(is_additive_selection(Modifiers::SHIFT));
+    assert!(is_additive_selection(Modifiers::COMMAND));
+    assert!(is_additive_selection(Modifiers::CTRL));
+    assert!(!is_additive_selection(Modifiers::ALT));
+    assert!(crate::ui::ADD_TO_SELECTION_HINT.contains("Shift"));
+    assert!(crate::ui::ADD_TO_SELECTION_HINT.contains("Ctrl/Cmd"));
+}
+
+#[test]
+fn wheel_forward_zooms_in_unless_inverted() {
+    use crate::app_core::scroll_zoom_factor;
+    assert!(scroll_zoom_factor(50.0, false) > 1.0);
+    assert!(scroll_zoom_factor(-50.0, false) < 1.0);
+    assert!(scroll_zoom_factor(50.0, true) < 1.0);
+
+    let directory = tempfile::tempdir().unwrap();
+    let context = Context::default();
+    for invert in [false, true] {
+        let mut app = loaded_app(&context, directory.path());
+        app.core.display.invert_scroll_zoom = invert;
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0));
+        let mut zoom_after_fit = None;
+        for frame in 0..6 {
+            let mut events = vec![egui::Event::PointerMoved(Pos2::new(450.0, 350.0))];
+            if frame == 2 {
+                events.push(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: Vec2::new(0.0, 1.0),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let mut output = context.run_ui(input, |ui| app.canvas(ui));
+            output.textures_delta.clear();
+            if frame == 1 {
+                zoom_after_fit = Some(app.core.zoom);
+            }
+        }
+        let before = zoom_after_fit.unwrap();
+        if invert {
+            assert!(app.core.zoom < before, "{} !< {before}", app.core.zoom);
+        } else {
+            assert!(app.core.zoom > before, "{} !> {before}", app.core.zoom);
+        }
+    }
+}
+
+#[test]
+fn old_display_preferences_load_with_scroll_default() {
+    let old = r#"{"theme":"Paper","color_mode":"Length","auto_color_scale":true,
+        "show_labels":false,"edge_opacity":0.5,"min_depth_color":0.0,
+        "max_depth_color":100.0,"node_scale":1.0}"#;
+    let display: DisplayOptions = serde_json::from_str(old).unwrap();
+    assert!(!display.invert_scroll_zoom);
+    assert!(!display.show_labels);
+    let saved: crate::session::Preferences =
+        serde_json::from_str(&format!(r#"{{"display":{old},"recent_files":[]}}"#)).unwrap();
+    assert!(!saved.display.invert_scroll_zoom);
+}
+
+#[test]
+fn selection_summary_cache_tracks_selection_changes() {
+    let directory = tempfile::tempdir().unwrap();
+    let context = Context::default();
+    let mut app = loaded_app(&context, directory.path());
+    let GfaApp {
+        core, load_state, ..
+    } = &mut app;
+    let LoadState::Loaded { gfa, view, .. } = load_state else {
+        unreachable!()
+    };
+    let (gfa, view) = (gfa.as_ref(), view.as_ref());
+    let total: usize = view.nodes.iter().map(|node| node.length).sum();
+
+    assert_eq!(core.selection_summary(gfa, view).node_count, 0);
+    core.select_all(view);
+    let summary = core.selection_summary(gfa, view);
+    assert_eq!(summary.node_count, view.nodes.len());
+    assert_eq!(summary.total_length, total);
+    assert_eq!(summary.sequence_count, view.nodes.len());
+    let (min, mean, max) = summary.depth.unwrap();
+    assert!(min <= mean && mean <= max);
+    assert!(core.selection_summary.is_cached_for(&core.selection));
+
+    core.selection.select_node(0, false);
+    assert!(!core.selection_summary.is_cached_for(&core.selection));
+    let summary = core.selection_summary(gfa, view);
+    assert_eq!(summary.node_count, 1);
+    assert_eq!(summary.total_length, view.nodes[0].length);
+
+    core.invert_selection(view);
+    assert_eq!(
+        core.selection_summary(gfa, view).node_count,
+        view.nodes.len() - 1
+    );
+    core.selection.clear();
+    assert_eq!(
+        core.selection_summary(gfa, view),
+        crate::selection::SelectionSummary::default()
+    );
+}
+
+#[test]
+fn side_panel_shortcut_toggles_and_ignores_text_fields() {
+    let context = Context::default();
+    let mut app = empty_app(&context);
+    let press = |app: &mut GfaApp, focus_text: bool| {
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: Key::H,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        let mut text = String::new();
+        let mut output = context.run_ui(input, |ui| {
+            if focus_text {
+                ui.add(egui::TextEdit::singleline(&mut text).id(egui::Id::new("t")))
+                    .request_focus();
+            }
+            app.core.shortcut_actions(ui.ctx());
+        });
+        output.textures_delta.clear();
+    };
+    press(&mut app, false);
+    assert!(app.core.side_panels_hidden);
+    press(&mut app, false);
+    assert!(!app.core.side_panels_hidden);
+    press(&mut app, true);
+    assert!(!app.core.side_panels_hidden);
 }

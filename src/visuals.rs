@@ -137,7 +137,7 @@ pub fn configure_style(ctx: &Context, theme: ThemePreset) {
             Color32::from_rgb(222, 228, 237),
             Color32::from_rgb(207, 220, 234),
             Color32::from_rgb(164, 207, 224),
-            Color32::from_rgb(20, 118, 158),
+            Color32::from_rgb(16, 106, 144),
         ),
         ThemePreset::Paper => (
             egui::Visuals::light(),
@@ -147,9 +147,33 @@ pub fn configure_style(ctx: &Context, theme: ThemePreset) {
             Color32::from_rgb(228, 220, 204),
             Color32::from_rgb(218, 207, 185),
             Color32::from_rgb(213, 171, 139),
-            Color32::from_rgb(161, 75, 52),
+            Color32::from_rgb(150, 68, 46),
         ),
     };
+    // Body and weak (hint) text colours, chosen for at least 4.5:1 contrast
+    // on both the panel fill and the section card fill (weak text is
+    // 5.1:1 or better on cards in every theme; egui's default faded weak text
+    // was about 2.6:1).
+    let (text, weak) = match theme {
+        ThemePreset::Graphite => (
+            Color32::from_rgb(200, 208, 220),
+            Color32::from_rgb(146, 156, 172),
+        ),
+        ThemePreset::Midnight => (
+            Color32::from_rgb(198, 210, 230),
+            Color32::from_rgb(140, 158, 186),
+        ),
+        ThemePreset::Light => (
+            Color32::from_rgb(40, 46, 56),
+            Color32::from_rgb(88, 98, 114),
+        ),
+        ThemePreset::Paper => (
+            Color32::from_rgb(52, 46, 38),
+            Color32::from_rgb(104, 92, 76),
+        ),
+    };
+    visuals.widgets.noninteractive.fg_stroke.color = text;
+    visuals.weak_text_color = Some(weak);
     visuals.panel_fill = panel;
     visuals.window_fill = panel;
     visuals.extreme_bg_color = extreme;
@@ -173,5 +197,9 @@ pub fn configure_style(ctx: &Context, theme: ThemePreset) {
         style.spacing.button_padding = Vec2::new(10.0, 6.0);
         style.spacing.indent = 16.0;
         style.spacing.slider_width = 150.0;
+        // egui's 9 pt "small" style is hard to read for hint text.
+        if let Some(small) = style.text_styles.get_mut(&egui::TextStyle::Small) {
+            small.size = 10.5;
+        }
     });
 }
