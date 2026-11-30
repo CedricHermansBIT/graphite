@@ -1037,9 +1037,7 @@ pub fn draw_legend(ui: &mut Ui, opts: &DisplayOptions) {
             });
         }
         ColorMode::Length => {
-            color_ramp(ui, |t| {
-                Color32::from_rgb((t * 200.0) as u8, 80, ((1.0 - t) * 200.0) as u8)
-            });
+            color_ramp(ui, crate::render::length_color_for_legend);
             ui.horizontal(|ui| {
                 hint(ui, "Short");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

@@ -1107,6 +1107,10 @@ pub fn depth_color_for_legend(t: f32) -> Color32 {
     depth_colormap(t)
 }
 
+pub fn length_color_for_legend(t: f32) -> Color32 {
+    length_colormap(t)
+}
+
 pub fn format_bp(bp: usize) -> String {
     if bp >= 1_000_000 {
         format!("{:.1} Mbp", bp as f64 / 1_000_000.0)
