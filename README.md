@@ -22,7 +22,7 @@ For settled large graphs, panning reuses cached segment bounds and edge geometry
 - Component sorting by length, segment count, coverage, or read count, with ascending/descending order and a top-N limit.
 - A component browser with topology, segment count, total length, mean coverage, and read count. Click a row to select and focus that component.
 - A minimap for navigation in large assemblies.
-- Depth/coverage and read-count support from common GFA tags, including hifiasm `rd:i` tags.
+- Depth/coverage and read-count support from common GFA tags (Flye `dp:i`, hifiasm `rd:i`, SPAdes `KC:i`) and from SPAdes/MEGAHIT/Velvet `_cov_` segment names.
 - Graph colour modes for coverage, length, read count, or a uniform colour.
 - Graphite, Midnight, Light, and Paper interface themes under **Settings → Theme**.
 - Selectable GFA path and haplotype-walk overlays, plus internal-position containment visualization.
@@ -40,7 +40,7 @@ Graphite currently targets GFA1. Header version tags are parsed and genuine GFA2
 | Record | Support |
 | --- | --- |
 | `H` header | Parsed, including `VN` version detection and generic optional tags |
-| `S` segment | Parsed and visualized; `LN`, `DP`, `RD` and `RC` are interpreted directly |
+| `S` segment | Parsed and visualized; `LN`, `DP`, `RD`, `KC`, `FC` and `RC` are interpreted directly. Depth comes from `DP`, else `RD`, else `KC`/length, else `FC`/length, else a `_cov_<depth>` name such as `NODE_1_length_205_cov_4.5` |
 | `L` link | Parsed and visualized; overlap CIGAR and optional tags are preserved |
 | `J` jump (GFA1.2) | Parsed and visualized as a dashed graph connection; distance and `SC:i:1` are preserved |
 | `P` path | Parsed into oriented path steps, including comma/link and semicolon/jump transitions |

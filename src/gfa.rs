@@ -3,12 +3,17 @@
 //! Strategy:
 //!  - Memory-map the file so the OS handles paging.
 //!  - Byte-level scans with ranges into the mmap for large textual fields.
+//!  - Tokenize each record once (SIMD tab search) and share the fields between
+//!    validation and parsing.
+//!  - Split large inputs into newline-aligned chunks parsed in parallel, then
+//!    merge them in file order so the result matches a serial parse exactly.
 //!  - Keep optional tags in one flat zero-copy table.
 //!  - Resolve segment references only after all S records have been indexed.
 //!  - Store path/walk steps in flat arrays rather than one allocation per record.
 
 use std::{
     io::Read,
+    mem::MaybeUninit,
     ops::Range,
     sync::{
         Arc,
@@ -21,6 +26,7 @@ use anyhow::{Context, Result};
 use flate2::read::MultiGzDecoder;
 #[cfg(not(target_arch = "wasm32"))]
 use memmap2::Mmap;
+use rayon::prelude::*;
 use std::ops::Deref;
 #[cfg(not(target_arch = "wasm32"))]
 use std::{
@@ -105,7 +111,7 @@ impl GfaVersion {
 }
 
 /// Generic optional GFA tag. The value remains zero-copy in the mapped input.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Tag {
     pub name: [u8; 2],
     pub value_type: u8,
@@ -119,7 +125,7 @@ impl Tag {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Header {
     /// Range into GfaGraph::tags.
     #[allow(dead_code)]
@@ -127,7 +133,7 @@ pub struct Header {
 }
 
 /// A segment (S line). The sequence is stored as a byte-range into the mmap.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Segment {
     #[allow(dead_code)]
     pub id: usize,
@@ -135,7 +141,9 @@ pub struct Segment {
     /// Range into GfaGraph::mmap; empty if sequence is *.
     pub seq_range: Range<usize>,
     pub length: usize,
-    /// Optional depth / coverage from DP (Flye) or rd (hifiasm).
+    /// Optional depth / coverage, by precedence: DP (Flye), RD (hifiasm),
+    /// KC or FC count divided by length (SPAdes), or a `_cov_<depth>` name
+    /// (SPAdes, MEGAHIT, Velvet).
     pub depth: Option<f64>,
     /// Optional RC tag (read count).
     pub read_count: Option<u64>,
@@ -151,7 +159,7 @@ impl Segment {
 }
 
 /// A standard GFA1 link (L line).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Link {
     pub from: usize,
     pub from_strand: Strand,
@@ -165,7 +173,7 @@ pub struct Link {
 }
 
 /// A GFA1.2 jump connection (J line).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Jump {
     pub from: usize,
     pub from_strand: Strand,
@@ -184,7 +192,7 @@ pub struct Jump {
 /// ordinary endpoint-to-endpoint display links: position can attach the
 /// contained segment inside the container.
 #[allow(dead_code)]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Containment {
     pub container: usize,
     pub container_strand: Strand,
@@ -213,7 +221,7 @@ pub struct PathStep {
 
 /// A GFA1 path (P line).
 #[allow(dead_code)]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct GfaPath {
     pub name: Arc<str>,
     /// Range into GfaGraph::path_steps.
@@ -232,7 +240,7 @@ pub struct OrientedSegment {
 
 /// A GFA1.1 walk (W line).
 #[allow(dead_code)]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Walk {
     pub sample_id: Arc<str>,
     pub haplotype_index: usize,
@@ -420,6 +428,134 @@ struct RawWalk {
     tag_range: Range<usize>,
 }
 
+/// Raw warnings from one chunk, in the order a serial parse would emit them.
+#[derive(Default)]
+struct Warnings(Vec<(usize, String)>);
+
+impl Warnings {
+    /// `warn` keeps only the first `MAX_DIAGNOSTICS + 1` warnings of the whole
+    /// file, so a chunk never needs to keep more than that many either.
+    fn push(&mut self, line: usize, message: impl Into<String>) {
+        if self.0.len() <= MAX_DIAGNOSTICS {
+            self.0.push((line, message.into()));
+        }
+    }
+
+    fn malformed(&mut self, line: usize, record: u8, reason: &str) {
+        if self.0.len() <= MAX_DIAGNOSTICS {
+            self.push(
+                line,
+                format!("Malformed {} record skipped: {reason}", record as char),
+            );
+        }
+    }
+}
+
+/// Records parsed from one newline-aligned byte range. Line numbers, segment
+/// ids and tag ranges are chunk-local until [`ChunkRecords::rebase`]; path and
+/// walk step ranges index the chunk's own raw step vectors. Byte ranges into
+/// the input are always absolute.
+#[derive(Default)]
+struct ChunkRecords {
+    lines: usize,
+    /// Line of the first unheaded GFA2 S record; parsing stopped there.
+    gfa2_line: Option<usize>,
+    warnings: Warnings,
+    headers: Vec<Header>,
+    segments: Vec<Segment>,
+    segment_lines: Vec<usize>,
+    sequence_segments: usize,
+    links: Vec<(usize, RawLink)>,
+    jumps: Vec<(usize, RawJump)>,
+    containments: Vec<(usize, RawContainment)>,
+    paths: Vec<(usize, RawPath)>,
+    raw_path_steps: Vec<RawPathStep>,
+    walks: Vec<(usize, RawWalk)>,
+    raw_walk_steps: Vec<RawWalkStep>,
+    tags: Vec<Tag>,
+}
+
+/// Counts of everything that precedes a chunk in file order.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct ChunkBase {
+    line: usize,
+    segment: usize,
+    tag: usize,
+}
+
+fn shift(range: &mut Range<usize>, offset: usize) {
+    range.start += offset;
+    range.end += offset;
+}
+
+impl ChunkRecords {
+    /// Converts chunk-local line numbers, segment ids and tag ranges to file-wide ones.
+    fn rebase(&mut self, base: ChunkBase) {
+        if base == ChunkBase::default() {
+            return;
+        }
+        let ChunkBase { line, segment, tag } = base;
+        for (index, record) in self.segments.iter_mut().enumerate() {
+            record.id = segment + index;
+            shift(&mut record.tag_range, tag);
+        }
+        for header in &mut self.headers {
+            shift(&mut header.tag_range, tag);
+        }
+        for record_line in &mut self.segment_lines {
+            *record_line += line;
+        }
+        for (record_line, link) in &mut self.links {
+            *record_line += line;
+            shift(&mut link.tag_range, tag);
+        }
+        for (record_line, jump) in &mut self.jumps {
+            *record_line += line;
+            shift(&mut jump.tag_range, tag);
+        }
+        for (record_line, containment) in &mut self.containments {
+            *record_line += line;
+            shift(&mut containment.tag_range, tag);
+        }
+        for (record_line, path) in &mut self.paths {
+            *record_line += line;
+            shift(&mut path.tag_range, tag);
+        }
+        for (record_line, walk) in &mut self.walks {
+            *record_line += line;
+            shift(&mut walk.tag_range, tag);
+        }
+        for (warning_line, _) in &mut self.warnings.0 {
+            *warning_line += line;
+        }
+        if let Some(gfa2_line) = &mut self.gfa2_line {
+            *gfa2_line += line;
+        }
+    }
+}
+
+/// One input line (without its terminator) and its chunk-local line number.
+#[derive(Clone, Copy)]
+struct Line<'a> {
+    text: &'a [u8],
+    start: usize,
+    number: usize,
+}
+
+impl Line<'_> {
+    fn range(&self, field: &[u8]) -> Range<usize> {
+        range_in_line(self.text, self.start, field)
+    }
+
+    fn non_star_range(&self, field: &[u8]) -> Range<usize> {
+        non_star_range(self.text, self.start, field)
+    }
+
+    fn tag(&self, field: &[u8]) -> Option<Tag> {
+        parse_tag_field(self.text, self.start, field)
+    }
+}
+
 // ── Parser ───────────────────────────────────────────────────────────────────
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -487,7 +623,7 @@ pub fn parse_gfa_owned(mut bytes: Vec<u8>) -> Result<GfaGraph> {
     let mut segments = 0usize;
     let mut connections = 0usize;
     let mut path_walk_steps = 0usize;
-    for line in bytes.split(|&byte| byte == b'\n') {
+    for line in split_bytes(&bytes, b'\n') {
         if line.get(1) != Some(&b'\t') {
             continue;
         }
@@ -505,12 +641,8 @@ pub fn parse_gfa_owned(mut bytes: Vec<u8>) -> Result<GfaGraph> {
             }
             b'W' => {
                 if let Some(field) = tab_fields(line).nth(6) {
-                    path_walk_steps = path_walk_steps.saturating_add(
-                        field
-                            .iter()
-                            .filter(|&&byte| byte == b'>' || byte == b'<')
-                            .count(),
-                    );
+                    path_walk_steps = path_walk_steps
+                        .saturating_add(memchr::memchr2_iter(b'>', b'<', field).count());
                 }
             }
             _ => {}
@@ -530,6 +662,12 @@ pub fn parse_gfa_owned(mut bytes: Vec<u8>) -> Result<GfaGraph> {
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_DECOMPRESSED_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const MAX_DIAGNOSTICS: usize = 1000;
+/// Inputs at least this large are split into chunks parsed in parallel.
+const PARALLEL_MIN_BYTES: usize = 4 * 1024 * 1024;
+/// Smallest parallel chunk, keeping per-chunk bookkeeping negligible.
+const MIN_CHUNK_BYTES: usize = 1024 * 1024;
+/// Longest stretch searched for a newline between cancellation checks.
+const NEWLINE_SCAN_WINDOW: usize = 64 * 1024;
 
 fn check_cancelled(cancel: &AtomicBool) -> Result<()> {
     anyhow::ensure!(!cancel.load(Ordering::Relaxed), "GFA loading cancelled");
@@ -591,6 +729,36 @@ fn parse_gfa_bytes(mmap: Mmap) -> Result<GfaGraph> {
 }
 
 fn parse_gfa_bytes_with_control(mmap: InputBytes, cancel: &AtomicBool) -> Result<GfaGraph> {
+    let chunk_bytes = parallel_chunk_bytes(mmap.len());
+    parse_gfa_bytes_chunked(mmap, cancel, chunk_bytes)
+}
+
+/// Picks the chunk size for a parallel parse, or None to parse serially.
+fn parallel_chunk_bytes(input_len: usize) -> Option<usize> {
+    if input_len < PARALLEL_MIN_BYTES || !may_wait_for_rayon() {
+        return None;
+    }
+    let threads = rayon::current_num_threads();
+    (threads > 1).then(|| (input_len / (threads * 4)).max(MIN_CHUNK_BYTES))
+}
+
+/// Rayon's parallel calls block the caller until the pool finishes. A browser
+/// main thread must never block, so the Wasm build only fans out when it is
+/// already running on a pool worker (the web loader parses inside
+/// `rayon::spawn`); anywhere else it keeps the serial path.
+fn may_wait_for_rayon() -> bool {
+    cfg!(not(target_arch = "wasm32")) || rayon::current_thread_index().is_some()
+}
+
+/// Parses the input serially (`chunk_bytes == None`) or as newline-aligned
+/// chunks of roughly `chunk_bytes` parsed in parallel. Both paths share the
+/// per-chunk parser and the in-order merge, so they produce identical graphs,
+/// diagnostics and errors.
+fn parse_gfa_bytes_chunked(
+    mmap: InputBytes,
+    cancel: &AtomicBool,
+    chunk_bytes: Option<usize>,
+) -> Result<GfaGraph> {
     check_cancelled(cancel)?;
     let bytes = &mmap[..];
     let version = detect_gfa_version(bytes, cancel)?;
@@ -601,295 +769,823 @@ fn parse_gfa_bytes_with_control(mmap: InputBytes, cancel: &AtomicBool) -> Result
         );
     }
 
-    let mut headers = Vec::new();
-    let mut segments = Vec::new();
-    let mut links_raw = Vec::new();
-    let mut jumps_raw = Vec::new();
-    let mut containments_raw = Vec::new();
-    let mut paths_raw = Vec::new();
-    let mut raw_path_steps = Vec::new();
-    let mut walks_raw = Vec::new();
-    let mut raw_walk_steps = Vec::new();
-    let mut tags = Vec::new();
-    let mut name_index: AHashMap<Arc<str>, usize> = AHashMap::new();
-    let mut diagnostics = Vec::new();
+    let parallel = chunk_bytes.is_some();
+    let ranges = match chunk_bytes {
+        Some(target) => split_into_chunks(bytes, target),
+        None => std::iter::once(0..bytes.len()).collect(),
+    };
+    let chunks = try_map(parallel, ranges, |range| {
+        parse_chunk(bytes, range, version, cancel)
+    })?;
+    let parts = assemble(bytes, chunks, cancel, parallel)?;
 
-    let mut pos = 0usize;
+    Ok(GfaGraph {
+        mmap,
+        version,
+        diagnostics: parts.diagnostics,
+        headers: parts.headers,
+        segments: parts.segments,
+        sequence_segment_count: parts.sequence_segment_count,
+        links: parts.links,
+        jumps: parts.jumps,
+        containments: parts.containments,
+        paths: parts.paths,
+        path_steps: parts.path_steps,
+        walks: parts.walks,
+        walk_steps: parts.walk_steps,
+        tags: parts.tags,
+        name_index: parts.name_index,
+    })
+}
+
+/// Splits `bytes` into ranges of at least `target` bytes that each end just
+/// after a newline (or at the end of input), so no line spans two chunks.
+fn split_into_chunks(bytes: &[u8], target: usize) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    let mut start = 0usize;
+    while start < bytes.len() {
+        let mut end = start.saturating_add(target.max(1)).min(bytes.len());
+        if end < bytes.len() {
+            end =
+                memchr::memchr(b'\n', &bytes[end - 1..]).map_or(bytes.len(), |offset| end + offset);
+        }
+        ranges.push(start..end);
+        start = end;
+    }
+    if ranges.is_empty() {
+        ranges.push(0..0);
+    }
+    ranges
+}
+
+fn try_map<T: Send, U: Send>(
+    parallel: bool,
+    items: Vec<T>,
+    f: impl Fn(T) -> Result<U> + Sync + Send,
+) -> Result<Vec<U>> {
+    if parallel {
+        items.into_par_iter().map(f).collect()
+    } else {
+        items.into_iter().map(f).collect()
+    }
+}
+
+fn join<A: Send, B: Send>(
+    parallel: bool,
+    a: impl FnOnce() -> A + Send,
+    b: impl FnOnce() -> B + Send,
+) -> (A, B) {
+    if parallel {
+        rayon::join(a, b)
+    } else {
+        (a(), b())
+    }
+}
+
+/// Concatenates per-chunk vectors in order; in parallel mode each part is
+/// moved into its slice of the output by its own task.
+fn concat_parts<T: Send>(mut parts: Vec<Vec<T>>, parallel: bool) -> Vec<T> {
+    if parts.len() == 1 {
+        return parts.pop().unwrap_or_default();
+    }
+    let total = parts.iter().map(Vec::len).sum();
+    let mut output = Vec::with_capacity(total);
+    if !parallel {
+        for mut part in parts {
+            output.append(&mut part);
+        }
+        return output;
+    }
+    {
+        let mut slots: &mut [MaybeUninit<T>] = &mut output.spare_capacity_mut()[..total];
+        let mut jobs = Vec::with_capacity(parts.len());
+        for part in parts {
+            let (head, tail) = std::mem::take(&mut slots).split_at_mut(part.len());
+            jobs.push((head, part));
+            slots = tail;
+        }
+        jobs.into_par_iter().for_each(|(slots, part)| {
+            for (slot, value) in slots.iter_mut().zip(part) {
+                slot.write(value);
+            }
+        });
+    }
+    // SAFETY: the first `total` spare slots were split into disjoint slices, one
+    // per part and exactly as long as it, and each job moved every element of
+    // its part into its slice. `for_each` returns only after all jobs finished;
+    // a panicking job propagates before this line, leaving the length at zero.
+    unsafe { output.set_len(total) };
+    output
+}
+
+/// Parses every record of one newline-aligned range. Unresolved references are
+/// kept by name; [`assemble`] resolves them once all segments are known.
+fn parse_chunk(
+    bytes: &[u8],
+    range: Range<usize>,
+    version: GfaVersion,
+    cancel: &AtomicBool,
+) -> Result<ChunkRecords> {
+    let mut out = ChunkRecords::default();
+    let mut fields: Vec<&[u8]> = Vec::with_capacity(16);
+    let end = range.end;
+    let mut pos = range.start;
     let mut line_number = 0usize;
-    while pos < bytes.len() {
+    while pos < end {
         check_cancelled(cancel)?;
         line_number += 1;
         let line_start = pos;
         // Bound each SIMD search so cancellation still responds on very long
         // path or sequence records.
-        while pos < bytes.len() {
-            let end = (pos + 64 * 1024).min(bytes.len());
-            if let Some(offset) = memchr::memchr(b'\n', &bytes[pos..end]) {
+        while pos < end {
+            let window_end = (pos + NEWLINE_SCAN_WINDOW).min(end);
+            if let Some(offset) = memchr::memchr(b'\n', &bytes[pos..window_end]) {
                 pos += offset;
                 break;
             }
-            pos = end;
+            pos = window_end;
             check_cancelled(cancel)?;
         }
         let mut line_end = pos;
         if line_end > line_start && bytes[line_end - 1] == b'\r' {
             line_end -= 1;
         }
-        if pos < bytes.len() {
+        if pos < end {
             pos += 1;
         }
 
-        let line = &bytes[line_start..line_end];
-        if line.is_empty() || line[0] == b'#' {
+        let text = &bytes[line_start..line_end];
+        if text.is_empty() || text[0] == b'#' {
             continue;
         }
-
-        if version == GfaVersion::Unspecified && line[0] == b'S' && looks_like_unheaded_gfa2(line) {
-            anyhow::bail!(
-                "GFA2 input detected on line {line_number}. Graphite currently supports GFA1 records."
-            );
+        split_fields(text, &mut fields);
+        if version == GfaVersion::Unspecified && text[0] == b'S' && unheaded_gfa2_fields(&fields) {
+            out.gfa2_line = Some(line_number);
+            break;
         }
-        if let Some(problem) = validate_record(line) {
-            warn(&mut diagnostics, line_number, problem);
+        let line = Line {
+            text,
+            start: line_start,
+            number: line_number,
+        };
+        parse_record(&mut out, line, &fields);
+    }
+    out.lines = line_number;
+    Ok(out)
+}
+
+fn required<'a>(fields: &[&'a [u8]], index: usize) -> std::result::Result<&'a [u8], &'static str> {
+    fields.get(index).copied().ok_or("missing required field")
+}
+
+fn orientation(field: &[u8]) -> Option<Strand> {
+    match field {
+        b"+" => Some(Strand::Forward),
+        b"-" => Some(Strand::Reverse),
+        _ => None,
+    }
+}
+
+fn parse_number<T: std::str::FromStr>(field: &[u8]) -> Option<T> {
+    std::str::from_utf8(field).ok()?.parse().ok()
+}
+
+/// Validates the required fields, then parses the record from the same
+/// tokenized fields. Warnings are emitted in the serial parser's order:
+/// required-field problems (which skip the record), optional-tag problems,
+/// then late record failures.
+fn parse_record(out: &mut ChunkRecords, line: Line<'_>, fields: &[&[u8]]) {
+    let record = line.text[0];
+    if !matches!(record, b'H' | b'S' | b'L' | b'J' | b'C' | b'P' | b'W') {
+        return;
+    }
+    if fields[0].len() != 1 {
+        out.warnings.malformed(
+            line.number,
+            record,
+            "record type must be one character followed by a tab",
+        );
+        return;
+    }
+    match record {
+        b'H' => {
+            let tag_range = push_tags(line, &fields[1..], &mut out.tags, &mut out.warnings);
+            out.headers.push(Header { tag_range });
+        }
+        b'S' => parse_s_record(out, line, fields),
+        b'L' | b'J' | b'C' => parse_connection_record(out, line, fields),
+        b'P' => parse_p_record(out, line, fields),
+        b'W' => parse_w_record(out, line, fields),
+        _ => unreachable!(),
+    }
+}
+
+fn parse_s_record(out: &mut ChunkRecords, line: Line<'_>, fields: &[&[u8]]) {
+    let checked = (|| {
+        if !valid_name(required(fields, 1)?) {
+            return Err("invalid segment name");
+        }
+        let sequence = required(fields, 2)?;
+        if sequence != b"*" && !valid_sequence(sequence) {
+            return Err("invalid segment sequence");
+        }
+        Ok(())
+    })();
+    if let Err(reason) = checked {
+        out.warnings.malformed(line.number, b'S', reason);
+        return;
+    }
+    let id = out.segments.len();
+    match parse_segment(line, fields, id, &mut out.tags, &mut out.warnings) {
+        Some(segment) => {
+            if !segment.seq_range.is_empty() {
+                out.sequence_segments += 1;
+            }
+            out.segments.push(segment);
+            out.segment_lines.push(line.number);
+        }
+        None => out.warnings.push(line.number, "Malformed S record skipped"),
+    }
+}
+
+fn tag_key(field: &[u8]) -> [u8; 2] {
+    [field[0].to_ascii_uppercase(), field[1].to_ascii_uppercase()]
+}
+
+fn nonnegative_number(value: &str) -> Option<f64> {
+    value
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite() && *value >= 0.0)
+}
+
+/// Parses a DP/RD value, warning when it is not a finite nonnegative number.
+/// The outer None means the value is not UTF-8 and leaves earlier values alone.
+fn checked_depth(
+    value: Option<&str>,
+    line: Line<'_>,
+    warnings: &mut Warnings,
+) -> Option<Option<f64>> {
+    let parsed = value.map(nonnegative_number);
+    if parsed.flatten().is_none() {
+        warnings.push(
+            line.number,
+            "Invalid depth value ignored (expected a finite nonnegative number)",
+        );
+    }
+    parsed
+}
+
+/// Parses a validated S record. Returns None (keeping `tags` unchanged) only
+/// if the name is not UTF-8, which validation already rules out.
+fn parse_segment(
+    line: Line<'_>,
+    fields: &[&[u8]],
+    id: usize,
+    tags: &mut Vec<Tag>,
+    warnings: &mut Warnings,
+) -> Option<Segment> {
+    let name_bytes = fields[1];
+    let sequence = fields[2];
+    let star = sequence == b"*";
+    let missing_sequence = star || sequence.is_empty();
+    if sequence.is_empty() {
+        warnings.push(
+            line.number,
+            "Empty segment sequence treated as missing; use '*' for a sequence-less segment",
+        );
+    }
+    let sequence_length = if star { 0 } else { sequence.len() };
+    let seq_range = line.non_star_range(sequence);
+
+    let mut length = sequence_length;
+    let mut dp_depth = None;
+    let mut read_depth = None;
+    let mut kmer_count = None;
+    let mut fragment_count = None;
+    let mut read_count = None;
+    let tag_start = tags.len();
+    for &field in &fields[3..] {
+        let Some(tag) = line.tag(field) else {
+            warnings.push(line.number, "Malformed optional tag ignored");
             continue;
-        }
-        validate_optional_fields(line, line_number, &mut diagnostics);
-
-        match line[0] {
-            b'H' => headers.push(parse_h_line(line, line_start, &mut tags)),
-            b'S' => {
-                let id = segments.len();
-                if let Some(seg) = parse_s_line(line, line_start, &mmap, id, &mut tags) {
-                    anyhow::ensure!(
-                        name_index.insert(seg.name.clone(), id).is_none(),
-                        "Duplicate GFA segment name '{}' on line {line_number}",
-                        seg.name
-                    );
-                    segments.push(seg);
-                } else {
-                    warn(&mut diagnostics, line_number, "Malformed S record skipped");
+        };
+        let value = std::str::from_utf8(&field[5..]).ok();
+        match (&tag_key(field), field[3]) {
+            (b"LN", b'i') => {
+                let declared = value.and_then(|value| value.parse::<usize>().ok());
+                match declared {
+                    Some(declared) if !missing_sequence && sequence.len() != declared => {
+                        warnings.push(
+                            line.number,
+                            "LN tag disagrees with embedded sequence length; using the sequence length",
+                        );
+                    }
+                    None => warnings.push(line.number, "Invalid LN length ignored"),
+                    _ => {}
+                }
+                if missing_sequence && value.is_some() {
+                    length = declared.unwrap_or(sequence_length);
                 }
             }
-            b'L' => {
-                if let Some(link) = parse_l_line(line, line_start, &mut tags) {
-                    links_raw.push((line_number, link));
-                } else {
-                    warn(&mut diagnostics, line_number, "Malformed L record skipped");
+            (b"DP", b'f' | b'i') => {
+                if let Some(depth) = checked_depth(value, line, warnings) {
+                    dp_depth = depth;
                 }
             }
-            b'J' => {
-                if let Some(jump) = parse_j_line(line, line_start, &mut tags) {
-                    jumps_raw.push((line_number, jump));
-                } else {
-                    warn(&mut diagnostics, line_number, "Malformed J record skipped");
+            (b"RD", b'f' | b'i') => {
+                if let Some(depth) = checked_depth(value, line, warnings) {
+                    read_depth = depth;
                 }
             }
-            b'C' => {
-                if let Some(containment) = parse_c_line(line, line_start, &mut tags) {
-                    containments_raw.push((line_number, containment));
-                } else {
-                    warn(&mut diagnostics, line_number, "Malformed C record skipped");
+            (b"RC", b'i') => {
+                if let Some(value) = value {
+                    read_count = value.parse().ok();
                 }
             }
-            b'P' => {
-                if let Some(path) = parse_p_line(line, line_start, &mut raw_path_steps, &mut tags) {
-                    paths_raw.push((line_number, path));
-                } else {
-                    warn(&mut diagnostics, line_number, "Malformed P record skipped");
+            (b"KC", b'f' | b'i') => {
+                if let Some(value) = value {
+                    kmer_count = nonnegative_number(value);
                 }
             }
-            b'W' => {
-                if let Some(walk) = parse_w_line(line, line_start, &mut raw_walk_steps, &mut tags) {
-                    walks_raw.push((line_number, walk));
-                } else {
-                    warn(&mut diagnostics, line_number, "Malformed W record skipped");
+            (b"FC", b'f' | b'i') => {
+                if let Some(value) = value {
+                    fragment_count = nonnegative_number(value);
                 }
             }
             _ => {}
         }
+        tags.push(tag);
     }
 
-    let numeric_name_index = build_numeric_name_index(&segments);
-    let numeric_names = numeric_name_index.as_deref();
-    let mut skipped_links = 0usize;
-    let mut links = Vec::with_capacity(links_raw.len());
-    for (line_number, raw) in links_raw {
-        check_cancelled(cancel)?;
-        let (Some(from), Some(to)) = (
-            resolve_name(&mmap, &raw.from_name, &name_index, numeric_names),
-            resolve_name(&mmap, &raw.to_name, &name_index, numeric_names),
-        ) else {
-            skipped_links += 1;
-            warn(
-                &mut diagnostics,
-                line_number,
-                "L record skipped: reference to an unknown segment",
-            );
+    let Ok(name) = std::str::from_utf8(name_bytes) else {
+        tags.truncate(tag_start);
+        return None;
+    };
+    let per_base = |count: Option<f64>| {
+        count
+            .filter(|_| length > 0)
+            .map(|count| count / length as f64)
+            .filter(|depth| depth.is_finite())
+    };
+    let depth = dp_depth
+        .or(read_depth)
+        .or_else(|| per_base(kmer_count))
+        .or_else(|| per_base(fragment_count))
+        .or_else(|| name_coverage(name_bytes));
+
+    Some(Segment {
+        id,
+        name: name.into(),
+        seq_range,
+        length,
+        depth,
+        read_count,
+        tag_range: tag_start..tags.len(),
+    })
+}
+
+/// Coverage encoded in SPAdes, MEGAHIT and Velvet style names, e.g.
+/// `NODE_1_length_205_cov_4.5` or `NODE_7_length_682_cov_19.0000_ID_21059`.
+fn name_coverage(name: &[u8]) -> Option<f64> {
+    memchr::memchr(b'_', name)?;
+    let start = memchr::memmem::rfind(name, b"_cov_")? + b"_cov_".len();
+    let rest = &name[start..];
+    let value = &rest[..memchr::memchr(b'_', rest).unwrap_or(rest.len())];
+    if !value.first().is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
+    nonnegative_number(std::str::from_utf8(value).ok()?)
+}
+
+/// Pushes the well-formed optional tags among `fields`, warning about the rest
+/// and about invalid DP/RD values.
+fn push_tags(
+    line: Line<'_>,
+    fields: &[&[u8]],
+    tags: &mut Vec<Tag>,
+    warnings: &mut Warnings,
+) -> Range<usize> {
+    let start = tags.len();
+    for &field in fields {
+        let Some(tag) = line.tag(field) else {
+            warnings.push(line.number, "Malformed optional tag ignored");
             continue;
         };
-        links.push(Link {
-            from,
-            from_strand: raw.from_strand,
-            to,
-            to_strand: raw.to_strand,
-            overlap_range: raw.overlap_range,
-            tag_range: raw.tag_range,
-        });
-    }
-
-    let mut skipped_jumps = 0usize;
-    let mut jumps = Vec::with_capacity(jumps_raw.len());
-    for (line_number, raw) in jumps_raw {
-        check_cancelled(cancel)?;
-        let (Some(from), Some(to)) = (
-            resolve_name(&mmap, &raw.from_name, &name_index, numeric_names),
-            resolve_name(&mmap, &raw.to_name, &name_index, numeric_names),
-        ) else {
-            skipped_jumps += 1;
-            warn(
-                &mut diagnostics,
-                line_number,
-                "J record skipped: reference to an unknown segment",
-            );
-            continue;
-        };
-        jumps.push(Jump {
-            from,
-            from_strand: raw.from_strand,
-            to,
-            to_strand: raw.to_strand,
-            distance: raw.distance,
-            shortcut: raw.shortcut,
-            tag_range: raw.tag_range,
-        });
-    }
-
-    let mut skipped_containments = 0usize;
-    let mut containments = Vec::with_capacity(containments_raw.len());
-    for (line_number, raw) in containments_raw {
-        check_cancelled(cancel)?;
-        let (Some(container), Some(contained)) = (
-            resolve_name(&mmap, &raw.container_name, &name_index, numeric_names),
-            resolve_name(&mmap, &raw.contained_name, &name_index, numeric_names),
-        ) else {
-            skipped_containments += 1;
-            warn(
-                &mut diagnostics,
-                line_number,
-                "C record skipped: reference to an unknown segment",
-            );
-            continue;
-        };
-        containments.push(Containment {
-            container,
-            container_strand: raw.container_strand,
-            contained,
-            contained_strand: raw.contained_strand,
-            position: raw.position,
-            overlap_range: raw.overlap_range,
-            tag_range: raw.tag_range,
-        });
-    }
-
-    let mut skipped_paths = 0usize;
-    let mut paths = Vec::with_capacity(paths_raw.len());
-    let mut path_steps = Vec::with_capacity(raw_path_steps.len());
-    for (line_number, raw) in paths_raw {
-        check_cancelled(cancel)?;
-        let start = path_steps.len();
-        let mut valid = true;
-        for (step_index, step) in raw_path_steps[raw.steps.clone()].iter().enumerate() {
-            if step_index & 0xffff == 0 {
-                check_cancelled(cancel)?;
-            }
-            let Some(segment) = resolve_name(&mmap, &step.name_range, &name_index, numeric_names)
-            else {
-                valid = false;
-                break;
-            };
-            path_steps.push(PathStep {
-                segment,
-                strand: step.strand,
-                connection_to_next: step.connection_to_next,
-            });
+        if matches!(&tag_key(field), b"DP" | b"RD") && matches!(field[3], b'f' | b'i') {
+            checked_depth(std::str::from_utf8(&field[5..]).ok(), line, warnings);
         }
-        if valid {
-            paths.push(GfaPath {
-                name: raw.name,
-                steps: start..path_steps.len(),
-                overlaps_range: raw.overlaps_range,
-                tag_range: raw.tag_range,
-            });
+        tags.push(tag);
+    }
+    start..tags.len()
+}
+
+/// L, J and C records share their first five fields.
+fn parse_connection_record(out: &mut ChunkRecords, line: Line<'_>, fields: &[&[u8]]) {
+    let record = line.text[0];
+    let checked = (|| {
+        let from = required(fields, 1)?;
+        if !valid_name(from) {
+            return Err("invalid source segment name");
+        }
+        let from_strand = orientation(required(fields, 2)?).ok_or("invalid source orientation")?;
+        let to = required(fields, 3)?;
+        if !valid_name(to) {
+            return Err("invalid target segment name");
+        }
+        let to_strand = orientation(required(fields, 4)?).ok_or("invalid target orientation")?;
+        let (position, value_index) = if record == b'C' {
+            let position = parse_number::<usize>(required(fields, 5)?)
+                .ok_or("invalid containment position")?;
+            (position, 6)
         } else {
-            path_steps.truncate(start);
-            skipped_paths += 1;
-            warn(
-                &mut diagnostics,
-                line_number,
-                "P record skipped: reference to an unknown segment",
-            );
-        }
-    }
-
-    let mut skipped_walks = 0usize;
-    let mut walks = Vec::with_capacity(walks_raw.len());
-    let mut walk_steps = Vec::with_capacity(raw_walk_steps.len());
-    for (line_number, raw) in walks_raw {
-        check_cancelled(cancel)?;
-        let start = walk_steps.len();
-        let mut valid = true;
-        for (step_index, step) in raw_walk_steps[raw.steps.clone()].iter().enumerate() {
-            if step_index & 0xffff == 0 {
-                check_cancelled(cancel)?;
+            (0, 5)
+        };
+        let value = required(fields, value_index)?;
+        let distance = if record == b'J' {
+            if value == b"*" {
+                None
+            } else {
+                Some(parse_number::<i64>(value).ok_or("invalid jump distance")?)
             }
-            let Some(segment) = resolve_name(&mmap, &step.name_range, &name_index, numeric_names)
-            else {
-                valid = false;
-                break;
-            };
-            walk_steps.push(OrientedSegment {
-                segment,
-                strand: step.strand,
-            });
-        }
-        if valid {
-            walks.push(Walk {
-                sample_id: raw.sample_id,
-                haplotype_index: raw.haplotype_index,
-                sequence_id: raw.sequence_id,
-                sequence_start: raw.sequence_start,
-                sequence_end: raw.sequence_end,
-                steps: start..walk_steps.len(),
-                tag_range: raw.tag_range,
-            });
+        } else if valid_cigar(value) {
+            None
         } else {
-            walk_steps.truncate(start);
-            skipped_walks += 1;
-            warn(
-                &mut diagnostics,
-                line_number,
-                "W record skipped: reference to an unknown segment",
-            );
+            return Err("invalid overlap CIGAR");
+        };
+        Ok((
+            from,
+            from_strand,
+            to,
+            to_strand,
+            position,
+            value,
+            distance,
+            value_index + 1,
+        ))
+    })();
+    let (from, from_strand, to, to_strand, position, value, distance, first_tag) = match checked {
+        Ok(parsed) => parsed,
+        Err(reason) => {
+            out.warnings.malformed(line.number, record, reason);
+            return;
         }
+    };
+    let tag_range = push_tags(line, &fields[first_tag..], &mut out.tags, &mut out.warnings);
+    let from_name = line.range(from);
+    let to_name = line.range(to);
+    match record {
+        b'L' => out.links.push((
+            line.number,
+            RawLink {
+                from_name,
+                from_strand,
+                to_name,
+                to_strand,
+                overlap_range: line.non_star_range(value),
+                tag_range,
+            },
+        )),
+        b'J' => {
+            let shortcut = out.tags[tag_range.clone()].iter().any(|tag| {
+                tag.name_eq(b"SC")
+                    && tag.value_type == b'i'
+                    && line
+                        .text
+                        .get(tag.value_range.start - line.start..tag.value_range.end - line.start)
+                        == Some(b"1")
+            });
+            out.jumps.push((
+                line.number,
+                RawJump {
+                    from_name,
+                    from_strand,
+                    to_name,
+                    to_strand,
+                    distance,
+                    shortcut,
+                    tag_range,
+                },
+            ));
+        }
+        _ => out.containments.push((
+            line.number,
+            RawContainment {
+                container_name: from_name,
+                container_strand: from_strand,
+                contained_name: to_name,
+                contained_strand: to_strand,
+                position,
+                overlap_range: line.non_star_range(value),
+                tag_range,
+            },
+        )),
+    }
+}
+
+fn parse_p_record(out: &mut ChunkRecords, line: Line<'_>, fields: &[&[u8]]) {
+    let checked = (|| {
+        let name = required(fields, 1)?;
+        if !valid_name(name) {
+            return Err("invalid path name");
+        }
+        let segments = required(fields, 2)?;
+        let overlaps = required(fields, 3)?;
+        if overlaps.is_empty() {
+            return Err("empty path overlap list");
+        }
+        Ok((name, segments, overlaps))
+    })();
+    let (name, segments, overlaps) = match checked {
+        Ok(parsed) => parsed,
+        Err(reason) => {
+            out.warnings.malformed(line.number, b'P', reason);
+            return;
+        }
+    };
+    let step_start = out.raw_path_steps.len();
+    let name = std::str::from_utf8(name)
+        .ok()
+        .filter(|_| parse_path_step_field(line, segments, &mut out.raw_path_steps));
+    let tag_range = push_tags(line, &fields[4..], &mut out.tags, &mut out.warnings);
+    let Some(name) = name else {
+        out.raw_path_steps.truncate(step_start);
+        out.tags.truncate(tag_range.start);
+        out.warnings.push(line.number, "Malformed P record skipped");
+        return;
+    };
+    out.paths.push((
+        line.number,
+        RawPath {
+            name: name.into(),
+            steps: step_start..out.raw_path_steps.len(),
+            overlaps_range: line.non_star_range(overlaps),
+            tag_range,
+        },
+    ));
+}
+
+fn parse_w_record(out: &mut ChunkRecords, line: Line<'_>, fields: &[&[u8]]) {
+    let checked = (|| {
+        let sample = required(fields, 1)?;
+        if sample.is_empty() {
+            return Err("empty walk sample ID");
+        }
+        let haplotype_index =
+            parse_number::<usize>(required(fields, 2)?).ok_or("invalid haplotype index")?;
+        let sequence_id = required(fields, 3)?;
+        if sequence_id.is_empty() {
+            return Err("empty walk sequence ID");
+        }
+        let start =
+            parse_optional_u64(required(fields, 4)?).ok_or("invalid walk start coordinate")?;
+        let end = parse_optional_u64(required(fields, 5)?).ok_or("invalid walk end coordinate")?;
+        if matches!((start, end), (Some(a), Some(b)) if a > b) {
+            return Err("walk end precedes start");
+        }
+        let walk = required(fields, 6)?;
+        Ok((sample, haplotype_index, sequence_id, start, end, walk))
+    })();
+    let (sample, haplotype_index, sequence_id, sequence_start, sequence_end, walk) = match checked {
+        Ok(parsed) => parsed,
+        Err(reason) => {
+            out.warnings.malformed(line.number, b'W', reason);
+            return;
+        }
+    };
+    let step_start = out.raw_walk_steps.len();
+    let ids = std::str::from_utf8(sample)
+        .ok()
+        .zip(std::str::from_utf8(sequence_id).ok())
+        .filter(|_| parse_walk_step_field(line, walk, &mut out.raw_walk_steps));
+    let tag_range = push_tags(line, &fields[7..], &mut out.tags, &mut out.warnings);
+    let Some((sample_id, sequence_id)) = ids else {
+        out.raw_walk_steps.truncate(step_start);
+        out.tags.truncate(tag_range.start);
+        out.warnings.push(line.number, "Malformed W record skipped");
+        return;
+    };
+    out.walks.push((
+        line.number,
+        RawWalk {
+            sample_id: sample_id.into(),
+            haplotype_index,
+            sequence_id: sequence_id.into(),
+            sequence_start,
+            sequence_end,
+            steps: step_start..out.raw_walk_steps.len(),
+            tag_range,
+        },
+    ));
+}
+
+// ── Assembly ─────────────────────────────────────────────────────────────────
+
+/// Everything in a [`GfaGraph`] except the input bytes and version.
+struct Assembled {
+    diagnostics: Vec<ParseDiagnostic>,
+    headers: Vec<Header>,
+    segments: Vec<Segment>,
+    sequence_segment_count: usize,
+    links: Vec<Link>,
+    jumps: Vec<Jump>,
+    containments: Vec<Containment>,
+    paths: Vec<GfaPath>,
+    path_steps: Vec<PathStep>,
+    walks: Vec<Walk>,
+    walk_steps: Vec<OrientedSegment>,
+    tags: Vec<Tag>,
+    name_index: AHashMap<Arc<str>, usize>,
+}
+
+/// Records of one chunk after name resolution. Path and walk step ranges index
+/// the chunk's own step vectors; skipped records are kept as line numbers.
+#[derive(Default)]
+struct ResolvedChunk {
+    links: Vec<Link>,
+    jumps: Vec<Jump>,
+    containments: Vec<Containment>,
+    paths: Vec<GfaPath>,
+    path_steps: Vec<PathStep>,
+    walks: Vec<Walk>,
+    walk_steps: Vec<OrientedSegment>,
+    skipped_links: Vec<usize>,
+    skipped_jumps: Vec<usize>,
+    skipped_containments: Vec<usize>,
+    skipped_paths: Vec<usize>,
+    skipped_walks: Vec<usize>,
+}
+
+/// Merges chunks in file order: renumbers lines, ids and ranges, rejects
+/// duplicate names, resolves references and replays every warning through
+/// [`warn`] in the order a single serial pass would have produced it.
+fn assemble(
+    bytes: &[u8],
+    mut chunks: Vec<ChunkRecords>,
+    cancel: &AtomicBool,
+    parallel: bool,
+) -> Result<Assembled> {
+    // A serial parse stops at the first unheaded GFA2 record, so later chunks
+    // must not contribute records or errors.
+    if let Some(stop) = chunks.iter().position(|chunk| chunk.gfa2_line.is_some()) {
+        chunks.truncate(stop + 1);
+    }
+    let mut bases = Vec::with_capacity(chunks.len());
+    let mut next = ChunkBase::default();
+    for chunk in &chunks {
+        bases.push(next);
+        next.line += chunk.lines;
+        next.segment += chunk.segments.len();
+        next.tag += chunk.tags.len();
+    }
+    let rebase = |(chunk, base): (&mut ChunkRecords, &ChunkBase)| chunk.rebase(*base);
+    if parallel {
+        chunks.par_iter_mut().zip(&bases).for_each(rebase);
+    } else {
+        chunks.iter_mut().zip(&bases).for_each(rebase);
     }
 
+    let mut diagnostics = Vec::new();
+    for chunk in &mut chunks {
+        for (line, message) in std::mem::take(&mut chunk.warnings.0) {
+            warn(&mut diagnostics, line, message);
+        }
+    }
+    let sequence_segment_count: usize = chunks.iter().map(|chunk| chunk.sequence_segments).sum();
+    macro_rules! concat_field {
+        ($chunks:ident, $field:ident) => {
+            concat_parts(
+                $chunks
+                    .iter_mut()
+                    .map(|chunk| std::mem::take(&mut chunk.$field))
+                    .collect(),
+                parallel,
+            )
+        };
+    }
+    let headers = concat_field!(chunks, headers);
+    let segments = concat_field!(chunks, segments);
+    let tags = concat_field!(chunks, tags);
+
+    check_cancelled(cancel)?;
+    let line_of_segment = |segment: usize| {
+        let chunk = bases.partition_point(|base| base.segment <= segment) - 1;
+        chunks[chunk].segment_lines[segment - bases[chunk].segment]
+    };
+    let duplicate = |segment: usize| {
+        anyhow::anyhow!(
+            "Duplicate GFA segment name '{}' on line {}",
+            segments[segment].name,
+            line_of_segment(segment)
+        )
+    };
+    let numeric_index = match build_numeric_name_index(&segments, parallel) {
+        Some(Ok(index)) => Some(index),
+        Some(Err(segment)) => return Err(duplicate(segment)),
+        None => None,
+    };
+    let hashed_index = match numeric_index {
+        Some(_) => None,
+        None => Some(
+            build_name_index(&segments, cancel).map_err(|error| match error {
+                NameIndexError::Duplicate(segment) => duplicate(segment),
+                NameIndexError::Cancelled(error) => error,
+            })?,
+        ),
+    };
+    if let Some(line) = chunks.last().and_then(|chunk| chunk.gfa2_line) {
+        anyhow::bail!(
+            "GFA2 input detected on line {line}. Graphite currently supports GFA1 records."
+        );
+    }
+
+    let resolve = |names: NameLookup<'_>| {
+        try_map(parallel, chunks, |chunk| {
+            resolve_chunk(bytes, chunk, names, cancel)
+        })
+    };
+    let (name_index, resolved) = match (numeric_index, hashed_index) {
+        (Some(numeric), _) => {
+            // Dense decimal names resolve without hashing, so the public name
+            // index can be built while references are resolved.
+            let (names, resolved) = join(
+                parallel,
+                || build_name_index_unchecked(&segments),
+                || resolve(NameLookup::Numeric(&numeric)),
+            );
+            (names, resolved?)
+        }
+        (None, Some(names)) => {
+            let resolved = resolve(NameLookup::Hashed(&names))?;
+            (names, resolved)
+        }
+        (None, None) => unreachable!(),
+    };
+
+    // Serial resolution warns about all links first, then jumps, containments,
+    // paths and walks; the warning cap makes that order observable.
+    let mut replay_skipped = |list: fn(&ResolvedChunk) -> &[usize], message: &str| {
+        let mut count = 0usize;
+        for chunk in &resolved {
+            for &line in list(chunk) {
+                count += 1;
+                warn(&mut diagnostics, line, message);
+            }
+        }
+        count
+    };
+    let skipped_links = replay_skipped(
+        ResolvedChunk::skipped_links,
+        "L record skipped: reference to an unknown segment",
+    );
+    let skipped_jumps = replay_skipped(
+        ResolvedChunk::skipped_jumps,
+        "J record skipped: reference to an unknown segment",
+    );
+    let skipped_containments = replay_skipped(
+        ResolvedChunk::skipped_containments,
+        "C record skipped: reference to an unknown segment",
+    );
+    let skipped_paths = replay_skipped(
+        ResolvedChunk::skipped_paths,
+        "P record skipped: reference to an unknown segment",
+    );
+    let skipped_walks = replay_skipped(
+        ResolvedChunk::skipped_walks,
+        "W record skipped: reference to an unknown segment",
+    );
     if skipped_links + skipped_jumps + skipped_containments + skipped_paths + skipped_walks > 0 {
         log::warn!(
             "GFA references to unknown segments skipped: {skipped_links} links, {skipped_jumps} jumps, {skipped_containments} containments, {skipped_paths} paths, {skipped_walks} walks"
         );
     }
 
+    let mut resolved = resolved;
+    let mut path_offset = 0usize;
+    let mut walk_offset = 0usize;
+    for chunk in &mut resolved {
+        for path in &mut chunk.paths {
+            shift(&mut path.steps, path_offset);
+        }
+        for walk in &mut chunk.walks {
+            shift(&mut walk.steps, walk_offset);
+        }
+        path_offset += chunk.path_steps.len();
+        walk_offset += chunk.walk_steps.len();
+    }
+    let links = concat_field!(resolved, links);
+    let jumps = concat_field!(resolved, jumps);
+    let containments = concat_field!(resolved, containments);
+    let paths = concat_field!(resolved, paths);
+    let path_steps = concat_field!(resolved, path_steps);
+    let walks = concat_field!(resolved, walks);
+    let walk_steps = concat_field!(resolved, walk_steps);
+
     check_cancelled(cancel)?;
     anyhow::ensure!(!segments.is_empty(), "No valid GFA segments found in input");
     diagnostics.sort_by_key(|diagnostic| diagnostic.line);
-    let sequence_segment_count = segments
-        .iter()
-        .filter(|segment| !segment.seq_range.is_empty())
-        .count();
 
-    Ok(GfaGraph {
-        mmap,
-        version,
+    Ok(Assembled {
         diagnostics,
         headers,
         segments,
@@ -906,6 +1602,160 @@ fn parse_gfa_bytes_with_control(mmap: InputBytes, cancel: &AtomicBool) -> Result
     })
 }
 
+impl ResolvedChunk {
+    fn skipped_links(&self) -> &[usize] {
+        &self.skipped_links
+    }
+    fn skipped_jumps(&self) -> &[usize] {
+        &self.skipped_jumps
+    }
+    fn skipped_containments(&self) -> &[usize] {
+        &self.skipped_containments
+    }
+    fn skipped_paths(&self) -> &[usize] {
+        &self.skipped_paths
+    }
+    fn skipped_walks(&self) -> &[usize] {
+        &self.skipped_walks
+    }
+}
+
+fn resolve_chunk(
+    bytes: &[u8],
+    chunk: ChunkRecords,
+    names: NameLookup<'_>,
+    cancel: &AtomicBool,
+) -> Result<ResolvedChunk> {
+    let resolve = |range: &Range<usize>| names.resolve(&bytes[range.clone()]);
+    let mut out = ResolvedChunk {
+        links: Vec::with_capacity(chunk.links.len()),
+        jumps: Vec::with_capacity(chunk.jumps.len()),
+        containments: Vec::with_capacity(chunk.containments.len()),
+        paths: Vec::with_capacity(chunk.paths.len()),
+        path_steps: Vec::with_capacity(chunk.raw_path_steps.len()),
+        walks: Vec::with_capacity(chunk.walks.len()),
+        walk_steps: Vec::with_capacity(chunk.raw_walk_steps.len()),
+        ..ResolvedChunk::default()
+    };
+
+    for (line, raw) in chunk.links {
+        check_cancelled(cancel)?;
+        let (Some(from), Some(to)) = (resolve(&raw.from_name), resolve(&raw.to_name)) else {
+            out.skipped_links.push(line);
+            continue;
+        };
+        out.links.push(Link {
+            from,
+            from_strand: raw.from_strand,
+            to,
+            to_strand: raw.to_strand,
+            overlap_range: raw.overlap_range,
+            tag_range: raw.tag_range,
+        });
+    }
+
+    for (line, raw) in chunk.jumps {
+        check_cancelled(cancel)?;
+        let (Some(from), Some(to)) = (resolve(&raw.from_name), resolve(&raw.to_name)) else {
+            out.skipped_jumps.push(line);
+            continue;
+        };
+        out.jumps.push(Jump {
+            from,
+            from_strand: raw.from_strand,
+            to,
+            to_strand: raw.to_strand,
+            distance: raw.distance,
+            shortcut: raw.shortcut,
+            tag_range: raw.tag_range,
+        });
+    }
+
+    for (line, raw) in chunk.containments {
+        check_cancelled(cancel)?;
+        let (Some(container), Some(contained)) =
+            (resolve(&raw.container_name), resolve(&raw.contained_name))
+        else {
+            out.skipped_containments.push(line);
+            continue;
+        };
+        out.containments.push(Containment {
+            container,
+            container_strand: raw.container_strand,
+            contained,
+            contained_strand: raw.contained_strand,
+            position: raw.position,
+            overlap_range: raw.overlap_range,
+            tag_range: raw.tag_range,
+        });
+    }
+
+    for (line, raw) in chunk.paths {
+        check_cancelled(cancel)?;
+        let start = out.path_steps.len();
+        let mut valid = true;
+        for (step_index, step) in chunk.raw_path_steps[raw.steps.clone()].iter().enumerate() {
+            if step_index & 0xffff == 0 {
+                check_cancelled(cancel)?;
+            }
+            let Some(segment) = resolve(&step.name_range) else {
+                valid = false;
+                break;
+            };
+            out.path_steps.push(PathStep {
+                segment,
+                strand: step.strand,
+                connection_to_next: step.connection_to_next,
+            });
+        }
+        if valid {
+            out.paths.push(GfaPath {
+                name: raw.name,
+                steps: start..out.path_steps.len(),
+                overlaps_range: raw.overlaps_range,
+                tag_range: raw.tag_range,
+            });
+        } else {
+            out.path_steps.truncate(start);
+            out.skipped_paths.push(line);
+        }
+    }
+
+    for (line, raw) in chunk.walks {
+        check_cancelled(cancel)?;
+        let start = out.walk_steps.len();
+        let mut valid = true;
+        for (step_index, step) in chunk.raw_walk_steps[raw.steps.clone()].iter().enumerate() {
+            if step_index & 0xffff == 0 {
+                check_cancelled(cancel)?;
+            }
+            let Some(segment) = resolve(&step.name_range) else {
+                valid = false;
+                break;
+            };
+            out.walk_steps.push(OrientedSegment {
+                segment,
+                strand: step.strand,
+            });
+        }
+        if valid {
+            out.walks.push(Walk {
+                sample_id: raw.sample_id,
+                haplotype_index: raw.haplotype_index,
+                sequence_id: raw.sequence_id,
+                sequence_start: raw.sequence_start,
+                sequence_end: raw.sequence_end,
+                steps: start..out.walk_steps.len(),
+                tag_range: raw.tag_range,
+            });
+        } else {
+            out.walk_steps.truncate(start);
+            out.skipped_walks.push(line);
+        }
+    }
+    Ok(out)
+}
+
 // ── Version detection ────────────────────────────────────────────────────────
 
 fn parse_version_value(value: &[u8]) -> GfaVersion {
@@ -919,172 +1769,90 @@ fn parse_version_value(value: &[u8]) -> GfaVersion {
 }
 
 fn detect_gfa_version(bytes: &[u8], cancel: &AtomicBool) -> Result<GfaVersion> {
-    for mut line in bytes.split(|&b| b == b'\n') {
+    let mut start = 0usize;
+    loop {
         check_cancelled(cancel)?;
+        // A line that does not start with H, # or a line terminator is a
+        // non-empty graph record; stop before scanning (possibly huge) it.
+        if bytes
+            .get(start)
+            .is_some_and(|byte| !matches!(byte, b'H' | b'#' | b'\n' | b'\r'))
+        {
+            break;
+        }
+        let end =
+            memchr::memchr(b'\n', &bytes[start..]).map_or(bytes.len(), |offset| start + offset);
+        let mut line = &bytes[start..end];
         if line.last() == Some(&b'\r') {
             line = &line[..line.len() - 1];
         }
-        if line.is_empty() || line.first() == Some(&b'#') {
-            continue;
-        }
-        if line.first() != Some(&b'H') {
-            // Header records conventionally precede graph records. Stopping
-            // here avoids a full extra pass over large headerless GFA1 files.
-            break;
-        }
-        for field in tab_fields(line).skip(1) {
-            if field.len() >= 5
-                && field[0].eq_ignore_ascii_case(&b'V')
-                && field[1].eq_ignore_ascii_case(&b'N')
-                && field[2] == b':'
-                && field[3].eq_ignore_ascii_case(&b'Z')
-                && field[4] == b':'
-            {
-                return Ok(parse_version_value(&field[5..]));
+        if !line.is_empty() && line.first() != Some(&b'#') {
+            if line.first() != Some(&b'H') {
+                // Header records conventionally precede graph records. Stopping
+                // here avoids a full extra pass over large headerless GFA1 files.
+                break;
+            }
+            for field in tab_fields(line).skip(1) {
+                if field.len() >= 5
+                    && field[0].eq_ignore_ascii_case(&b'V')
+                    && field[1].eq_ignore_ascii_case(&b'N')
+                    && field[2] == b':'
+                    && field[3].eq_ignore_ascii_case(&b'Z')
+                    && field[4] == b':'
+                {
+                    return Ok(parse_version_value(&field[5..]));
+                }
             }
         }
+        if end == bytes.len() {
+            break;
+        }
+        start = end + 1;
     }
     Ok(GfaVersion::Unspecified)
 }
 
-fn looks_like_unheaded_gfa2(bytes: &[u8]) -> bool {
-    for mut line in bytes.split(|&b| b == b'\n') {
-        if line.last() == Some(&b'\r') {
-            line = &line[..line.len() - 1];
-        }
-        if line.first() != Some(&b'S') {
-            continue;
-        }
-        let mut fields = tab_fields(line);
-        let _ = fields.next();
-        let _name = fields.next();
-        let Some(third) = fields.next() else {
-            continue;
-        };
-        let Some(fourth) = fields.next() else {
-            continue;
-        };
-        // GFA1's third field is a sequence or *, never an integer length.
-        // GFA2's S record is S <id> <length> <sequence>.
-        if !third.is_empty()
-            && third.iter().all(u8::is_ascii_digit)
-            && (fourth == b"*" || !fourth.starts_with(b"LN:"))
-        {
-            return true;
-        }
-    }
-    false
+/// GFA1's third S field is a sequence or *, never an integer length; GFA2's S
+/// record is `S <id> <length> <sequence>`.
+fn unheaded_gfa2_fields(fields: &[&[u8]]) -> bool {
+    let (Some(third), Some(fourth)) = (fields.get(2), fields.get(3)) else {
+        return false;
+    };
+    !third.is_empty()
+        && third.iter().all(u8::is_ascii_digit)
+        && (*fourth == b"*" || !fourth.starts_with(b"LN:"))
 }
 
-// ── Line parsers ─────────────────────────────────────────────────────────────
-
-/// Validate required fields before the permissive record parsers run, so a
-/// truncated record cannot quietly acquire invented defaults.
-fn validate_record(line: &[u8]) -> Option<String> {
-    let record = *line.first()?;
-    if !matches!(record, b'H' | b'S' | b'L' | b'J' | b'C' | b'P' | b'W') {
-        return None;
-    }
-    let result = (|| -> std::result::Result<(), &'static str> {
-        let mut fields = tab_fields(line);
-        if fields.next() != Some(&line[..1]) {
-            return Err("record type must be one character followed by a tab");
-        }
-        let mut next = || fields.next().ok_or("missing required field");
-        match record {
-            b'H' => {}
-            b'S' => {
-                if !valid_name(next()?) {
-                    return Err("invalid segment name");
-                }
-                let sequence = next()?;
-                if sequence != b"*"
-                    && !sequence
-                        .iter()
-                        .all(|b| b.is_ascii_alphabetic() || matches!(b, b'=' | b'.'))
-                {
-                    return Err("invalid segment sequence");
-                }
-            }
-            b'L' | b'J' | b'C' => {
-                if !valid_name(next()?) {
-                    return Err("invalid source segment name");
-                }
-                if !matches!(next()?, b"+" | b"-") {
-                    return Err("invalid source orientation");
-                }
-                if !valid_name(next()?) {
-                    return Err("invalid target segment name");
-                }
-                if !matches!(next()?, b"+" | b"-") {
-                    return Err("invalid target orientation");
-                }
-                if record == b'C'
-                    && std::str::from_utf8(next()?)
-                        .ok()
-                        .and_then(|v| v.parse::<usize>().ok())
-                        .is_none()
-                {
-                    return Err("invalid containment position");
-                }
-                let value = next()?;
-                if record == b'J' {
-                    if value != b"*"
-                        && std::str::from_utf8(value)
-                            .ok()
-                            .and_then(|v| v.parse::<i64>().ok())
-                            .is_none()
-                    {
-                        return Err("invalid jump distance");
-                    }
-                } else if !valid_cigar(value) {
-                    return Err("invalid overlap CIGAR");
-                }
-            }
-            b'P' => {
-                if !valid_name(next()?) {
-                    return Err("invalid path name");
-                }
-                next()?;
-                if next()?.is_empty() {
-                    return Err("empty path overlap list");
-                }
-            }
-            b'W' => {
-                if next()?.is_empty() {
-                    return Err("empty walk sample ID");
-                }
-                if std::str::from_utf8(next()?)
-                    .ok()
-                    .and_then(|v| v.parse::<usize>().ok())
-                    .is_none()
-                {
-                    return Err("invalid haplotype index");
-                }
-                if next()?.is_empty() {
-                    return Err("empty walk sequence ID");
-                }
-                let start = parse_optional_u64(next()?).ok_or("invalid walk start coordinate")?;
-                let end = parse_optional_u64(next()?).ok_or("invalid walk end coordinate")?;
-                if matches!((start, end), (Some(a), Some(b)) if a > b) {
-                    return Err("walk end precedes start");
-                }
-                next()?;
-            }
-            _ => unreachable!(),
-        }
-        Ok(())
-    })();
-    result
-        .err()
-        .map(|reason| format!("Malformed {} record skipped: {reason}", record as char))
-}
+// ── Field helpers ────────────────────────────────────────────────────────────
 
 fn valid_name(name: &[u8]) -> bool {
-    !name.is_empty()
-        && !matches!(name[0], b'*' | b'=')
-        && name.iter().all(|&b| (33..=126).contains(&b))
-        && !name.windows(2).any(|pair| pair == b"+," || pair == b"-,")
+    if name.is_empty() || matches!(name[0], b'*' | b'=') {
+        return false;
+    }
+    let mut previous = 0u8;
+    for &byte in name {
+        // Printable ASCII without a "+," or "-," pair, which would make path
+        // step lists ambiguous.
+        if !(33..=126).contains(&byte) || (byte == b',' && matches!(previous, b'+' | b'-')) {
+            return false;
+        }
+        previous = byte;
+    }
+    true
+}
+
+/// True if every byte is an ASCII letter, '=' or '.'. Blocks are checked
+/// without early exits so the compiler can vectorise them.
+fn valid_sequence(sequence: &[u8]) -> bool {
+    #[inline(always)]
+    fn allowed(byte: u8) -> bool {
+        ((byte | 0x20).wrapping_sub(b'a') < 26) | (byte == b'=') | (byte == b'.')
+    }
+    let (blocks, remainder) = sequence.as_chunks::<64>();
+    blocks
+        .iter()
+        .all(|block| block.iter().fold(true, |ok, &byte| ok & allowed(byte)))
+        && remainder.iter().all(|&byte| allowed(byte))
 }
 
 fn valid_cigar(value: &[u8]) -> bool {
@@ -1109,73 +1877,42 @@ fn valid_cigar(value: &[u8]) -> bool {
     !value.is_empty() && !digits
 }
 
-fn validate_optional_fields(
-    line: &[u8],
-    line_number: usize,
-    diagnostics: &mut Vec<ParseDiagnostic>,
-) {
-    let required = match line[0] {
-        b'H' => 1,
-        b'S' => 3,
-        b'L' | b'J' => 6,
-        b'C' | b'W' => 7,
-        b'P' => 4,
-        _ => return,
-    };
-    let sequence = (line[0] == b'S').then(|| tab_fields(line).nth(2).unwrap());
-    if sequence.is_some_and(|sequence| sequence.is_empty()) {
-        warn(
-            diagnostics,
-            line_number,
-            "Empty segment sequence treated as missing; use '*' for a sequence-less segment",
-        );
-    }
-    for field in tab_fields(line).skip(required) {
-        if field.len() < 5
-            || field[2] != b':'
-            || field[4] != b':'
-            || !field[0].is_ascii_alphabetic()
-            || !field[1].is_ascii_alphanumeric()
-            || !matches!(field[3], b'A' | b'i' | b'f' | b'Z' | b'J' | b'H' | b'B')
-        {
-            warn(diagnostics, line_number, "Malformed optional tag ignored");
-            continue;
+/// Splits like `bytes.split(|&b| b == delimiter)`, using a SIMD search.
+fn split_bytes(bytes: &[u8], delimiter: u8) -> impl Iterator<Item = &[u8]> {
+    let mut start = 0usize;
+    let mut finished = false;
+    let mut delimiters = memchr::memchr_iter(delimiter, bytes);
+    std::iter::from_fn(move || {
+        if finished {
+            return None;
         }
-        let value = std::str::from_utf8(&field[5..]).ok();
-        if field[..2].eq_ignore_ascii_case(b"LN") && field[3] == b'i' && sequence.is_some() {
-            match value.and_then(|v| v.parse::<usize>().ok()) {
-                Some(length)
-                    if sequence.is_some_and(|seq| {
-                        !seq.is_empty() && seq != b"*" && seq.len() != length
-                    }) =>
-                {
-                    warn(
-                        diagnostics,
-                        line_number,
-                        "LN tag disagrees with embedded sequence length; using the sequence length",
-                    );
-                }
-                None => warn(diagnostics, line_number, "Invalid LN length ignored"),
-                _ => {}
+        Some(match delimiters.next() {
+            Some(end) => {
+                let piece = &bytes[start..end];
+                start = end + 1;
+                piece
             }
-        }
-        if (field[..2].eq_ignore_ascii_case(b"DP") || field[..2].eq_ignore_ascii_case(b"RD"))
-            && matches!(field[3], b'f' | b'i')
-            && value
-                .and_then(|v| v.parse::<f64>().ok())
-                .is_none_or(|v| !v.is_finite() || v < 0.0)
-        {
-            warn(
-                diagnostics,
-                line_number,
-                "Invalid depth value ignored (expected a finite nonnegative number)",
-            );
-        }
-    }
+            None => {
+                finished = true;
+                &bytes[start..]
+            }
+        })
+    })
 }
 
 fn tab_fields(line: &[u8]) -> impl Iterator<Item = &[u8]> {
-    line.split(|&b| b == b'\t')
+    split_bytes(line, b'\t')
+}
+
+/// Tokenizes a line once into reusable storage.
+fn split_fields<'a>(line: &'a [u8], fields: &mut Vec<&'a [u8]>) {
+    fields.clear();
+    let mut start = 0usize;
+    for tab in memchr::memchr_iter(b'\t', line) {
+        fields.push(&line[start..tab]);
+        start = tab + 1;
+    }
+    fields.push(&line[start..]);
 }
 
 fn range_in_line(line: &[u8], line_start: usize, field: &[u8]) -> Range<usize> {
@@ -1209,313 +1946,71 @@ fn parse_tag_field(line: &[u8], line_start: usize, field: &[u8]) -> Option<Tag> 
     })
 }
 
-fn parse_h_line(line: &[u8], line_start: usize, tags: &mut Vec<Tag>) -> Header {
-    let start = tags.len();
-    for field in tab_fields(line).skip(1) {
-        if let Some(tag) = parse_tag_field(line, line_start, field) {
-            tags.push(tag);
-        }
-    }
-    Header {
-        tag_range: start..tags.len(),
-    }
-}
-
+/// Parses one S line without validating its required fields.
+#[cfg(test)]
 fn parse_s_line(
     line: &[u8],
     line_start: usize,
-    mmap: &[u8],
+    _mmap: &[u8],
     id: usize,
     tags: &mut Vec<Tag>,
 ) -> Option<Segment> {
-    let mut fields = tab_fields(line);
-    fields.next();
-    let name_bytes = fields.next()?;
-    let seq_bytes = fields.next()?;
-
-    let name: Arc<str> = std::str::from_utf8(name_bytes).ok()?.into();
-    let seq_range = non_star_range(line, line_start, seq_bytes);
-    let sequence_length = if seq_bytes == b"*" {
-        0
-    } else {
-        seq_bytes.len()
-    };
-
-    let mut seg_length = sequence_length;
-    let mut dp_depth = None;
-    let mut read_depth = None;
-    let mut read_count = None;
-    let tag_start = tags.len();
-
-    for field in fields {
-        let Some(tag) = parse_tag_field(line, line_start, field) else {
-            continue;
-        };
-        let value = &mmap[tag.value_range.clone()];
-        let value_str = std::str::from_utf8(value).ok();
-        let upper_name = [
-            tag.name[0].to_ascii_uppercase(),
-            tag.name[1].to_ascii_uppercase(),
-        ];
-        let value_type = tag.value_type.to_ascii_lowercase();
-
-        match (&upper_name, value_type, value_str) {
-            (b"LN", b'i', Some(value)) => {
-                if seq_bytes == b"*" || seq_bytes.is_empty() {
-                    seg_length = value.parse().unwrap_or(sequence_length);
-                }
-            }
-            (b"DP", b'f' | b'i', Some(value)) => {
-                dp_depth = value
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|v| v.is_finite() && *v >= 0.0);
-            }
-            (b"RD", b'f' | b'i', Some(value)) => {
-                read_depth = value
-                    .parse::<f64>()
-                    .ok()
-                    .filter(|v| v.is_finite() && *v >= 0.0);
-            }
-            (b"RC", b'i', Some(value)) => {
-                read_count = value.parse().ok();
-            }
-            _ => {}
-        }
-        tags.push(tag);
-    }
-
-    Some(Segment {
-        id,
-        name,
-        seq_range,
-        length: seg_length,
-        depth: dp_depth.or(read_depth),
-        read_count,
-        tag_range: tag_start..tags.len(),
-    })
-}
-
-fn parse_l_line(line: &[u8], line_start: usize, tags: &mut Vec<Tag>) -> Option<RawLink> {
-    let mut fields = tab_fields(line);
-    fields.next();
-    let from_name = range_in_line(line, line_start, fields.next()?);
-    let from_strand = Strand::from_byte(*fields.next()?.first()?)?;
-    let to_name = range_in_line(line, line_start, fields.next()?);
-    let to_strand = Strand::from_byte(*fields.next()?.first()?)?;
-    let overlap = fields.next().unwrap_or(b"*");
-    let overlap_range = non_star_range(line, line_start, overlap);
-
-    let tag_start = tags.len();
-    for field in fields {
-        if let Some(tag) = parse_tag_field(line, line_start, field) {
-            tags.push(tag);
-        }
-    }
-
-    Some(RawLink {
-        from_name,
-        from_strand,
-        to_name,
-        to_strand,
-        overlap_range,
-        tag_range: tag_start..tags.len(),
-    })
-}
-
-fn parse_j_line(line: &[u8], line_start: usize, tags: &mut Vec<Tag>) -> Option<RawJump> {
-    let mut fields = tab_fields(line);
-    fields.next();
-    let from_name = range_in_line(line, line_start, fields.next()?);
-    let from_strand = Strand::from_byte(*fields.next()?.first()?)?;
-    let to_name = range_in_line(line, line_start, fields.next()?);
-    let to_strand = Strand::from_byte(*fields.next()?.first()?)?;
-    let distance_field = fields.next().unwrap_or(b"*");
-    let distance = if distance_field == b"*" {
-        None
-    } else {
-        std::str::from_utf8(distance_field).ok()?.parse().ok()
-    };
-
-    let tag_start = tags.len();
-    let mut shortcut = false;
-    for field in fields {
-        let Some(tag) = parse_tag_field(line, line_start, field) else {
-            continue;
-        };
-        let upper_name = [
-            tag.name[0].to_ascii_uppercase(),
-            tag.name[1].to_ascii_uppercase(),
-        ];
-        let relative_start = tag.value_range.start.checked_sub(line_start)?;
-        let relative_end = tag.value_range.end.checked_sub(line_start)?;
-        if &upper_name == b"SC"
-            && tag.value_type.eq_ignore_ascii_case(&b'i')
-            && line.get(relative_start..relative_end) == Some(b"1")
-        {
-            shortcut = true;
-        }
-        tags.push(tag);
-    }
-
-    Some(RawJump {
-        from_name,
-        from_strand,
-        to_name,
-        to_strand,
-        distance,
-        shortcut,
-        tag_range: tag_start..tags.len(),
-    })
-}
-
-fn parse_c_line(line: &[u8], line_start: usize, tags: &mut Vec<Tag>) -> Option<RawContainment> {
-    let mut fields = tab_fields(line);
-    fields.next();
-    let container_name = range_in_line(line, line_start, fields.next()?);
-    let container_strand = Strand::from_byte(*fields.next()?.first()?)?;
-    let contained_name = range_in_line(line, line_start, fields.next()?);
-    let contained_strand = Strand::from_byte(*fields.next()?.first()?)?;
-    let position = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
-    let overlap = fields.next().unwrap_or(b"*");
-    let overlap_range = non_star_range(line, line_start, overlap);
-
-    let tag_start = tags.len();
-    for field in fields {
-        if let Some(tag) = parse_tag_field(line, line_start, field) {
-            tags.push(tag);
-        }
-    }
-
-    Some(RawContainment {
-        container_name,
-        container_strand,
-        contained_name,
-        contained_strand,
-        position,
-        overlap_range,
-        tag_range: tag_start..tags.len(),
-    })
-}
-
-fn parse_p_line(
-    line: &[u8],
-    line_start: usize,
-    raw_steps: &mut Vec<RawPathStep>,
-    tags: &mut Vec<Tag>,
-) -> Option<RawPath> {
-    let mut fields = tab_fields(line);
-    fields.next();
-    let name: Arc<str> = std::str::from_utf8(fields.next()?).ok()?.into();
-    let segment_field = fields.next()?;
-    let overlaps_field = fields.next().unwrap_or(b"*");
-
-    let start = raw_steps.len();
-    if !parse_path_step_field(line, line_start, segment_field, raw_steps) {
-        raw_steps.truncate(start);
+    let mut fields = Vec::new();
+    split_fields(line, &mut fields);
+    if fields.len() < 3 {
         return None;
     }
-    let tag_start = tags.len();
-    tags.extend(fields.filter_map(|field| parse_tag_field(line, line_start, field)));
-
-    Some(RawPath {
-        name,
-        steps: start..raw_steps.len(),
-        overlaps_range: non_star_range(line, line_start, overlaps_field),
-        tag_range: tag_start..tags.len(),
-    })
+    let line = Line {
+        text: line,
+        start: line_start,
+        number: 1,
+    };
+    parse_segment(line, &fields, id, tags, &mut Warnings::default())
 }
 
-fn parse_path_step_field(
-    line: &[u8],
-    line_start: usize,
-    field: &[u8],
-    output: &mut Vec<RawPathStep>,
-) -> bool {
+fn parse_path_step_field(line: Line<'_>, field: &[u8], output: &mut Vec<RawPathStep>) -> bool {
     if field.is_empty() || field == b"*" {
         return false;
     }
 
     let mut token_start = 0usize;
-    let mut i = 0usize;
-    while i <= field.len() {
-        let at_end = i == field.len();
-        let separator = if at_end {
-            None
-        } else {
-            match field[i] {
-                b',' if i > token_start && matches!(field[i - 1], b'+' | b'-') => {
-                    Some(PathConnection::Link)
-                }
-                b';' if i > token_start && matches!(field[i - 1], b'+' | b'-') => {
-                    Some(PathConnection::Jump)
-                }
-                _ => {
-                    i += 1;
-                    continue;
-                }
+    let mut search = 0usize;
+    loop {
+        // ',' and ';' separate steps only directly after an orientation;
+        // elsewhere they belong to the segment name.
+        let (token_end, connection_to_next) = loop {
+            let Some(offset) = memchr::memchr2(b',', b';', &field[search..]) else {
+                break (field.len(), None);
+            };
+            let i = search + offset;
+            search = i + 1;
+            if i > token_start && matches!(field[i - 1], b'+' | b'-') {
+                let connection = if field[i] == b',' {
+                    PathConnection::Link
+                } else {
+                    PathConnection::Jump
+                };
+                break (i, Some(connection));
             }
         };
 
-        let token = &field[token_start..i];
+        let token = &field[token_start..token_end];
         if token.len() < 2 {
             return false;
         }
-        let Some(strand) = Strand::from_byte(*token.last().unwrap()) else {
+        let Some(strand) = Strand::from_byte(token[token.len() - 1]) else {
             return false;
         };
-        let name = &token[..token.len() - 1];
-        if name.is_empty() {
-            return false;
-        }
-
         output.push(RawPathStep {
-            name_range: range_in_line(line, line_start, name),
+            name_range: line.range(&token[..token.len() - 1]),
             strand,
-            connection_to_next: separator,
+            connection_to_next,
         });
-
-        if at_end {
-            break;
+        if connection_to_next.is_none() {
+            return true;
         }
-        token_start = i + 1;
-        i += 1;
+        token_start = token_end + 1;
     }
-    true
-}
-
-fn parse_w_line(
-    line: &[u8],
-    line_start: usize,
-    raw_steps: &mut Vec<RawWalkStep>,
-    tags: &mut Vec<Tag>,
-) -> Option<RawWalk> {
-    let mut fields = tab_fields(line);
-    fields.next();
-    let sample_id: Arc<str> = std::str::from_utf8(fields.next()?).ok()?.into();
-    let haplotype_index = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
-    let sequence_id: Arc<str> = std::str::from_utf8(fields.next()?).ok()?.into();
-    let sequence_start = parse_optional_u64(fields.next()?)?;
-    let sequence_end = parse_optional_u64(fields.next()?)?;
-    let walk_field = fields.next()?;
-
-    let start = raw_steps.len();
-    if !parse_walk_step_field(line, line_start, walk_field, raw_steps) {
-        raw_steps.truncate(start);
-        return None;
-    }
-    let tag_start = tags.len();
-    tags.extend(fields.filter_map(|field| parse_tag_field(line, line_start, field)));
-
-    Some(RawWalk {
-        sample_id,
-        haplotype_index,
-        sequence_id,
-        sequence_start,
-        sequence_end,
-        steps: start..raw_steps.len(),
-        tag_range: tag_start..tags.len(),
-    })
 }
 
 fn parse_optional_u64(field: &[u8]) -> Option<Option<u64>> {
@@ -1526,12 +2021,7 @@ fn parse_optional_u64(field: &[u8]) -> Option<Option<u64>> {
     }
 }
 
-fn parse_walk_step_field(
-    line: &[u8],
-    line_start: usize,
-    field: &[u8],
-    output: &mut Vec<RawWalkStep>,
-) -> bool {
+fn parse_walk_step_field(line: Line<'_>, field: &[u8], output: &mut Vec<RawWalkStep>) -> bool {
     if field.is_empty() {
         return false;
     }
@@ -1544,21 +2034,20 @@ fn parse_walk_step_field(
             _ => return false,
         };
         let name_start = i + 1;
-        i = name_start;
-        while i < field.len() && field[i] != b'>' && field[i] != b'<' {
-            i += 1;
-        }
+        i = memchr::memchr2(b'>', b'<', &field[name_start..])
+            .map_or(field.len(), |offset| name_start + offset);
         if i == name_start {
             return false;
         }
-        let name = &field[name_start..i];
         output.push(RawWalkStep {
-            name_range: range_in_line(line, line_start, name),
+            name_range: line.range(&field[name_start..i]),
             strand,
         });
     }
     true
 }
+
+// ── Name resolution ──────────────────────────────────────────────────────────
 
 fn canonical_decimal_id(name: &[u8]) -> Option<usize> {
     if name.is_empty() || (name.len() > 1 && name[0] == b'0') {
@@ -1572,41 +2061,88 @@ fn canonical_decimal_id(name: &[u8]) -> Option<usize> {
     })
 }
 
-fn build_numeric_name_index(segments: &[Segment]) -> Option<Vec<usize>> {
-    let mut ids = Vec::with_capacity(segments.len());
-    let mut max_id = 0usize;
-    for segment in segments {
-        let id = canonical_decimal_id(segment.name.as_bytes())?;
-        max_id = max_id.max(id);
-        ids.push(id);
-    }
-    // Sparse or very large identifiers should use the existing hash index.
+/// Dense decimal names resolve through a direct index instead of hashing.
+/// Returns None when a name is not a canonical decimal or the ids are sparse,
+/// and Err with the first segment whose id repeats an earlier segment's.
+fn build_numeric_name_index(
+    segments: &[Segment],
+    parallel: bool,
+) -> Option<std::result::Result<Vec<usize>, usize>> {
+    let id =
+        |segment: &Segment| canonical_decimal_id(segment.name.as_bytes()).unwrap_or(usize::MAX);
+    // usize::MAX marks a non-decimal name; it also fails the density check.
+    let ids: Vec<usize> = if parallel {
+        segments.par_iter().map(id).collect()
+    } else {
+        segments.iter().map(id).collect()
+    };
+    let max_id = ids.iter().copied().max().unwrap_or(0);
+    // Sparse or very large identifiers should use the hash index.
     if max_id > segments.len().saturating_mul(4).saturating_add(1024) {
         return None;
     }
     let mut index = vec![usize::MAX; max_id.checked_add(1)?];
     for (segment, id) in ids.into_iter().enumerate() {
+        if index[id] != usize::MAX {
+            return Some(Err(segment));
+        }
         index[id] = segment;
     }
-    Some(index)
+    Some(Ok(index))
 }
 
-fn resolve_name(
-    mmap: &[u8],
-    name_range: &Range<usize>,
-    name_index: &AHashMap<Arc<str>, usize>,
-    numeric_names: Option<&[usize]>,
-) -> Option<usize> {
-    let bytes = &mmap[name_range.clone()];
-    if let Some(index) = numeric_names {
-        let id = canonical_decimal_id(bytes)?;
-        return index
-            .get(id)
-            .copied()
-            .filter(|&segment| segment != usize::MAX);
+enum NameIndexError {
+    Duplicate(usize),
+    Cancelled(anyhow::Error),
+}
+
+fn build_name_index(
+    segments: &[Segment],
+    cancel: &AtomicBool,
+) -> std::result::Result<AHashMap<Arc<str>, usize>, NameIndexError> {
+    let mut index = AHashMap::with_capacity(segments.len());
+    for (id, segment) in segments.iter().enumerate() {
+        if id & 0xffff == 0 {
+            check_cancelled(cancel).map_err(NameIndexError::Cancelled)?;
+        }
+        if index.insert(segment.name.clone(), id).is_some() {
+            return Err(NameIndexError::Duplicate(id));
+        }
     }
-    let name = std::str::from_utf8(bytes).ok()?;
-    name_index.get(name).copied()
+    Ok(index)
+}
+
+/// Builds the name index for names already known to be unique.
+fn build_name_index_unchecked(segments: &[Segment]) -> AHashMap<Arc<str>, usize> {
+    let mut index = AHashMap::with_capacity(segments.len());
+    index.extend(
+        segments
+            .iter()
+            .enumerate()
+            .map(|(id, segment)| (segment.name.clone(), id)),
+    );
+    index
+}
+
+#[derive(Clone, Copy)]
+enum NameLookup<'a> {
+    Numeric(&'a [usize]),
+    Hashed(&'a AHashMap<Arc<str>, usize>),
+}
+
+impl NameLookup<'_> {
+    fn resolve(self, name: &[u8]) -> Option<usize> {
+        match self {
+            Self::Numeric(index) => {
+                let id = canonical_decimal_id(name)?;
+                index
+                    .get(id)
+                    .copied()
+                    .filter(|&segment| segment != usize::MAX)
+            }
+            Self::Hashed(index) => index.get(std::str::from_utf8(name).ok()?).copied(),
+        }
+    }
 }
 
 // ── Tests ────────────────────────────────────────────────────────────────────
@@ -1993,5 +2529,222 @@ mod tests {
                 .to_string()
                 .contains("No valid GFA segments")
         );
+    }
+
+    fn assert_same_graph(serial: &GfaGraph, chunked: &GfaGraph, context: &str) {
+        assert_eq!(&serial.mmap[..], &chunked.mmap[..], "{context}: bytes");
+        assert_eq!(serial.version, chunked.version, "{context}: version");
+        assert_eq!(
+            serial.diagnostics, chunked.diagnostics,
+            "{context}: diagnostics"
+        );
+        assert_eq!(serial.headers, chunked.headers, "{context}: headers");
+        assert_eq!(serial.segments, chunked.segments, "{context}: segments");
+        assert_eq!(
+            serial.sequence_segment_count, chunked.sequence_segment_count,
+            "{context}: sequence count"
+        );
+        assert_eq!(serial.links, chunked.links, "{context}: links");
+        assert_eq!(serial.jumps, chunked.jumps, "{context}: jumps");
+        assert_eq!(
+            serial.containments, chunked.containments,
+            "{context}: containments"
+        );
+        assert_eq!(serial.paths, chunked.paths, "{context}: paths");
+        assert_eq!(
+            serial.path_steps, chunked.path_steps,
+            "{context}: path steps"
+        );
+        assert_eq!(serial.walks, chunked.walks, "{context}: walks");
+        assert_eq!(
+            serial.walk_steps, chunked.walk_steps,
+            "{context}: walk steps"
+        );
+        assert_eq!(serial.tags, chunked.tags, "{context}: tags");
+        assert_eq!(
+            serial.name_index, chunked.name_index,
+            "{context}: name index"
+        );
+    }
+
+    fn parse_with_chunks(bytes: &[u8], chunk_bytes: Option<usize>) -> Result<GfaGraph> {
+        parse_gfa_bytes_chunked(
+            InputBytes::Owned(bytes.to_vec()),
+            &AtomicBool::new(false),
+            chunk_bytes,
+        )
+    }
+
+    #[test]
+    fn chunked_parallel_parse_matches_serial_parse() {
+        let mut many_warnings = b"S\ta\tA\n".to_vec();
+        for i in 0..(MAX_DIAGNOSTICS + 20) {
+            many_warnings.extend_from_slice(format!("S\tb{i}\tACGT\tbad\n").as_bytes());
+            if i % 7 == 0 {
+                many_warnings.extend_from_slice(b"L\ta\t+\tmissing\t-\t0M\n");
+            }
+        }
+        many_warnings.extend_from_slice(b"P\tp\ta+,missing+\t*\n");
+        let mut numeric = Vec::new();
+        for i in 1..=300 {
+            numeric.extend_from_slice(format!("S\t{i}\tAC\tKC:i:{}\n", i * 2).as_bytes());
+        }
+        for i in 1..300 {
+            numeric.extend_from_slice(format!("L\t{i}\t+\t{}\t-\t1M\n", i + 1).as_bytes());
+        }
+        numeric.extend_from_slice(b"P\tp\t1+,2-;3+\t1M,5J\nW\ts\t0\tc\t0\t3\t>1<2>3\n");
+
+        let fixtures: Vec<Vec<u8>> = vec![
+            b"# comment\nH\tVN:Z:1.2\tTS:i:10\r\nS\ta\tACGT\tDP:f:2\tXX\r\n\r\nS\tb,c\t*\tLN:i:7\tKC:i:14\nS\tbroken\nL\ta\t+\tb,c\t-\t3M\tMQ:i:60\nJ\ta\t+\tb,c\t-\t1000\tSC:i:1\nJ\ta\t-\tb,c\t+\t*\nC\ta\t-\tb,c\t+\t2\t3M\tNM:i:0\nP\tp1\ta+,b,c-;a+\t1M,10J\tTP:Z:x\nP\tp2\t*\t*\nP\tp3\ta+,nope-\t*\nW\tNA1\t1\tchr1\t0\t11\t>a<b,c>a\tXY:B:i,1,2\nW\tNA1\t2\tchr1\t9\t2\t>a\nW\tNA1\t3\tchr1\t*\t*\t*\nL\ta\t+\tghost\t+\t0M\nJ\tghost\t+\ta\t+\t5\nC\tghost\t+\ta\t+\t0\t*\nx\tunknown record\nL\ta\t?\ta\t+\t0M\nS\tNODE_9_length_10_cov_3.5_ID_17\tACGTACGTAC\tdp:f:-1\n".to_vec(),
+            b"S\ta\tA\nS\tb\tC\nS\ta\tG\nS\tb\tT\n".to_vec(),
+            b"S\t1\tA\nS\t2\tC\nS\t1\tG\n".to_vec(),
+            b"S\ta\tA\nS\tx\t4\tACGT\nS\ta\tG\n".to_vec(),
+            b"S\ta\tA\nS\ta\tG\nS\tx\t4\tACGT\n".to_vec(),
+            b"S\ta\tA\nL\ta\t+\ta\t-\t0M".to_vec(),
+            b"not a GFA file\n".to_vec(),
+            b"\n\n\n".to_vec(),
+            many_warnings,
+            numeric,
+        ];
+        for (index, fixture) in fixtures.iter().enumerate() {
+            let serial = parse_with_chunks(fixture, None);
+            for chunk_bytes in [1, 2, 7, 64, 1024] {
+                let context = format!("fixture {index}, chunk size {chunk_bytes}");
+                let chunked = parse_with_chunks(fixture, Some(chunk_bytes));
+                match (&serial, &chunked) {
+                    (Ok(serial), Ok(chunked)) => assert_same_graph(serial, chunked, &context),
+                    (Err(serial), Err(chunked)) => {
+                        assert_eq!(serial.to_string(), chunked.to_string(), "{context}")
+                    }
+                    _ => panic!(
+                        "{context}: serial {:?} vs chunked {:?}",
+                        serial.as_ref().err().map(ToString::to_string),
+                        chunked.as_ref().err().map(ToString::to_string)
+                    ),
+                }
+            }
+        }
+        // Spot-check that the fixtures exercise what they claim to.
+        let graph = parse_with_chunks(&fixtures[0], Some(1)).unwrap();
+        assert_eq!(graph.paths.len(), 1);
+        assert_eq!(graph.walks.len(), 1);
+        assert_eq!(graph.jumps.len(), 2);
+        assert_eq!(graph.containments.len(), 1);
+        assert!(graph.diagnostics.len() > 8);
+        let error = parse_with_chunks(&fixtures[3], Some(1)).err().unwrap();
+        assert!(error.to_string().contains("GFA2 input detected on line 2"));
+        let error = parse_with_chunks(&fixtures[4], Some(1)).err().unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("Duplicate GFA segment name 'a' on line 2")
+        );
+        let error = parse_with_chunks(&fixtures[2], Some(3)).err().unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("Duplicate GFA segment name '1' on line 3")
+        );
+        let graph = parse_with_chunks(&fixtures[8], Some(5)).unwrap();
+        assert_eq!(graph.diagnostics.len(), MAX_DIAGNOSTICS + 1);
+    }
+
+    #[test]
+    fn chunk_boundaries_follow_newlines() {
+        let bytes = b"ab\ncd\n\nef";
+        for target in 1..12 {
+            let ranges = split_into_chunks(bytes, target);
+            assert_eq!(ranges.first().unwrap().start, 0);
+            assert_eq!(ranges.last().unwrap().end, bytes.len());
+            for pair in ranges.windows(2) {
+                assert_eq!(pair[0].end, pair[1].start);
+                assert_eq!(bytes[pair[0].end - 1], b'\n');
+            }
+        }
+    }
+
+    fn segment_depth(line: &[u8]) -> Option<f64> {
+        parse_s_line(line, 0, line, 0, &mut Vec::new())
+            .unwrap()
+            .depth
+    }
+
+    #[test]
+    fn derives_depth_from_kmer_and_fragment_counts() {
+        assert_eq!(segment_depth(b"S\t1\tACGT\tKC:i:10"), Some(2.5));
+        assert_eq!(segment_depth(b"S\t1\t*\tLN:i:20\tKC:i:10"), Some(0.5));
+        assert_eq!(segment_depth(b"S\t1\tACGT\tFC:i:2"), Some(0.5));
+        assert_eq!(segment_depth(b"S\t1\tACGT\tkc:f:6.0"), Some(1.5));
+        // A count without a length cannot become a per-base depth.
+        assert_eq!(segment_depth(b"S\t1\t*\tKC:i:10"), None);
+        assert_eq!(segment_depth(b"S\t1\t*\tLN:i:0\tKC:i:10"), None);
+    }
+
+    #[test]
+    fn derives_depth_from_assembler_names() {
+        assert_eq!(segment_depth(b"S\tNODE_1_length_205_cov_4.5\t*"), Some(4.5));
+        assert_eq!(
+            segment_depth(b"S\tNODE_10530_length_682131_cov_19.0000_ID_21059\t*"),
+            Some(19.0)
+        );
+        assert_eq!(
+            segment_depth(b"S\tEDGE_3_length_56_cov_25\tACGT"),
+            Some(25.0)
+        );
+        for name in [
+            "NODE_1_length_205",
+            "NODE_1_cov_",
+            "NODE_1_cov_x",
+            "NODE_1_cov_-4",
+            "NODE_1_cov_inf",
+            "NODE_1_cov_4.5.6",
+            "cov_4",
+            "12",
+        ] {
+            let line = format!("S\t{name}\t*");
+            assert_eq!(segment_depth(line.as_bytes()), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn coverage_sources_follow_precedence() {
+        let name = "NODE_1_length_4_cov_9.0";
+        let cases = [
+            ("\tDP:f:1\tRD:i:2\tKC:i:12\tFC:i:16", 1.0),
+            ("\tRD:i:2\tKC:i:12\tFC:i:16", 2.0),
+            ("\tFC:i:16\tKC:i:12", 3.0),
+            ("\tFC:i:16", 4.0),
+            ("", 9.0),
+            // Invalid higher-precedence tags fall through to the next source.
+            ("\tDP:f:NaN\tKC:i:-4\tFC:i:16", 4.0),
+            ("\tKC:Z:12", 9.0),
+        ];
+        for (tags, expected) in cases {
+            let line = format!("S\t{name}\tACGT{tags}");
+            assert_eq!(segment_depth(line.as_bytes()), Some(expected), "{tags}");
+        }
+    }
+
+    #[test]
+    fn new_coverage_sources_add_no_diagnostics() {
+        let graph = parse(b"S\ta\tACGT\tKC:i:-1\tFC:f:nope\nS\tNODE_1_cov_x\t*\n");
+        assert!(graph.diagnostics.is_empty());
+        assert!(graph.segments.iter().all(|segment| segment.depth.is_none()));
+    }
+
+    #[test]
+    fn fast_sequence_check_matches_byte_rule() {
+        for byte in 0..=u8::MAX {
+            let expected = byte.is_ascii_alphabetic() || matches!(byte, b'=' | b'.');
+            for len in [1, 63, 64, 65, 130] {
+                let mut sequence = vec![b'A'; len];
+                sequence[len - 1] = byte;
+                assert_eq!(valid_sequence(&sequence), expected, "byte {byte} len {len}");
+                sequence[len - 1] = b'C';
+                sequence[0] = byte;
+                assert_eq!(valid_sequence(&sequence), expected, "byte {byte} len {len}");
+            }
+        }
+        assert!(valid_sequence(b""));
     }
 }
