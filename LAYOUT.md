@@ -19,7 +19,11 @@ The Rust backend now follows the important multilevel and force-scheduling ideas
 - force scaling based on current drawing size and oscillation damping;
 - Bandage-style postprocessing with rescaling and low-repulsion/high-spring fine tuning;
 - Bandage's simple split/merge untangling pass;
-- Rayon-parallel repulsive-force evaluation and independent connected-component solves;
+- Rayon-parallel attraction (per-node gather over a cached adjacency), Barnes-Hut tree
+  construction, Morton-ordered repulsion, edge simplification, component splitting,
+  coarsening and prolongation, plus independent connected-component solves. Every
+  parallel reduction uses a fixed order, so layouts are bitwise identical at any
+  thread count;
 - Graphite's existing component packing after the solver completes.
 
 This is a clean Graphite-specific implementation of the algorithmic ideas, not a source translation of OGDF's FMMM/NMM code.
@@ -174,3 +178,11 @@ isolated contig is also linear. Minimum and maximum segment counts filter by
 connected-component size, and top-N is applied to the remaining components.
 Components and their segments are ordered largest first before layout and
 rendering.
+
+Changing a filter does not lay the graph out from scratch. Before a rebuild,
+Graphite keeps each segment's current geometry. A component whose segments all
+come from one previous layout, with unchanged point counts, keeps its shape
+(including manual moves); only components with newly visible segments are laid
+out, and then all components are re-packed. Loosening a filter again restores
+the earlier shapes. The previous graph stays visible, dimmed, while the rebuild
+runs, and the selection, GFA overlays and zoom are kept afterwards.

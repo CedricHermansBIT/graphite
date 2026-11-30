@@ -1,5 +1,30 @@
 # Changelog
 
+## Unreleased
+
+- Parallel, single-pass GFA parsing (3–9× faster; HPRC chr22 4.7 s → 0.6 s) with
+  identical results, and coverage from `KC`/`FC` tags and SPAdes/MEGAHIT-style
+  `_cov_` segment names after `DP` and `RD`.
+- Parallel Rust layout solver: attraction, tree build, coarsening and prolongation
+  no longer run serially; ~30% faster at 48 threads with bitwise-identical output.
+- Shared layout topology and compact indices: a 1M-segment graph uses ~0.9 GB
+  instead of ~2.4 GB in the desktop app; the idle layout thread now sleeps.
+- Filter changes reuse existing component geometry (1M segments: 10.7 s → 1.6 s),
+  keep the previous graph visible while rebuilding, and preserve selection,
+  overlays and zoom.
+- Canvas: spatial index and batched meshes (1M-segment detail frames ~10 ms →
+  ~1 ms), anti-aliased segments with clear strand arrows, zoom-scaled links,
+  non-overlapping labels with halos, viridis depth and amber length colormaps,
+  neutral colour for missing values, on-canvas legend, hover details, cached
+  minimap that no longer hides the graph, and cached path/walk overlays.
+- Figure exports gain the colour legend, decluttered labels and anti-aliasing.
+- Interface: legend shows the effective range; percentile-based colour scaling;
+  Shift/Ctrl/Cmd add to selections; `#N` component search; wheel-forward zooms in
+  (with an invert option); collapsible panels and `H` to hide side panels;
+  checkbox-based optional filters and unit-aware length entry; sortable component
+  table; cached selection summaries; higher-contrast hint text; new empty, error
+  and loading screens; web drag-and-drop and `wasm-opt` builds.
+
 ## 0.1.0 — unreleased
 
 - Rust multilevel layout, GFA1.0–1.2 records and optional Bandage/OGDF backend.

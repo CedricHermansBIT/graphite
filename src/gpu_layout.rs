@@ -167,7 +167,7 @@ mod enabled {
                 || positions.len().div_ceil(64)
                     > limits.max_compute_workgroups_per_dimension as usize
                 || nodes.len() * std::mem::size_of::<GpuNode>() > max_bytes
-                || positions.len() * std::mem::size_of::<Pos2>() > max_bytes
+                || std::mem::size_of_val(positions) > max_bytes
                 || ordered.len() * std::mem::size_of::<u32>() > max_bytes
             {
                 return Err("layout exceeds this GPU's compute buffer limits");
