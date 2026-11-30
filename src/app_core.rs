@@ -15,7 +15,7 @@ use crate::{
     gfa::GfaGraph,
     graph::ViewGraph,
     history::{History, PendingEdit},
-    layout::Layout,
+    layout::{Layout, ReuseReport},
     render::{
         RenderCache, RenderParams, draw_gfa_overlays, draw_graph, draw_graph_cached, hit_test_node,
     },
@@ -651,6 +651,70 @@ impl AppCore {
         self.grabbed_phys = None;
         self.grab_offset = [0.0; 2];
         self.grab_world = None;
+    }
+
+    /// Reset after a filter rebuild without losing the user's place:
+    /// selected segments that are still visible stay selected (mapped through
+    /// GFA segment indices), GFA overlays stay, and when geometry was reused
+    /// the zoom is kept and the pan follows a surviving segment near the
+    /// viewport centre so it stays where it was on screen. Otherwise fit.
+    pub(crate) fn reset_for_rebuild(
+        &mut self,
+        previous: (&ViewGraph, &Layout),
+        view: &ViewGraph,
+        layout: &Layout,
+        reuse: &ReuseReport,
+        filter: FilterParams,
+    ) {
+        let (old_view, old_layout) = previous;
+        let remap = |node: usize| {
+            old_view
+                .nodes
+                .get(node)
+                .and_then(|info| view.seg_to_node.get(&info.seg_idx))
+                .copied()
+        };
+        let nodes: Vec<usize> = self
+            .selection
+            .nodes
+            .iter()
+            .filter_map(|&n| remap(n))
+            .collect();
+        let edges: Vec<(usize, usize)> = self
+            .selection
+            .edges
+            .iter()
+            .filter_map(|&(a, b)| Some((remap(a)?, remap(b)?)))
+            .collect();
+        let anchor = if reuse.reused_any() {
+            rebuild_anchor_delta(
+                old_view,
+                old_layout,
+                view,
+                layout,
+                reuse,
+                &self.selection,
+                self.zoom,
+                self.pan,
+            )
+        } else {
+            None
+        };
+        let (zoom, pan) = (self.zoom, self.pan);
+        let overlays = std::mem::take(&mut self.overlays);
+        let component_query = std::mem::take(&mut self.component_query);
+
+        self.reset_for_graph(view, filter);
+        self.selection.nodes.extend(nodes);
+        self.selection.edges.extend(edges);
+        // Path/walk overlays index the GFA, which a filter does not change.
+        self.overlays = overlays;
+        self.component_query = component_query;
+        if let Some(delta) = anchor {
+            self.zoom = zoom;
+            self.pan = pan - Vec2::new(delta[0], delta[1]) * zoom;
+            self.pending_fit = false;
+        }
     }
 
     pub(crate) fn restore_session_ui(&mut self, session: &crate::session::Session) {
@@ -1353,4 +1417,41 @@ impl AppCore {
             .nodes
             .extend((0..view.nodes.len()).filter(|index| !old.contains(index)));
     }
+}
+
+/// World-space shift of the reused segment nearest the viewport centre
+/// (preferring selected segments) between the old and the rebuilt layout.
+#[allow(clippy::too_many_arguments)]
+fn rebuild_anchor_delta(
+    old_view: &ViewGraph,
+    old_layout: &Layout,
+    view: &ViewGraph,
+    layout: &Layout,
+    reuse: &ReuseReport,
+    selection: &Selection,
+    zoom: f32,
+    pan: Vec2,
+) -> Option<[f32; 2]> {
+    let centre = [-pan.x / zoom.max(1e-9), -pan.y / zoom.max(1e-9)];
+    let mut best: Option<(bool, f32, usize, usize)> = None;
+    let count = old_view.nodes.len().min(old_layout.num_nodes());
+    for (old_node, info) in old_view.nodes.iter().enumerate().take(count) {
+        let Some(&node) = view.seg_to_node.get(&info.seg_idx) else {
+            continue;
+        };
+        if node >= layout.num_nodes() || !reuse.node_reused.get(node).copied().unwrap_or(false) {
+            continue;
+        }
+        let p = old_layout.center(old_node);
+        let distance = (p[0] - centre[0]).powi(2) + (p[1] - centre[1]).powi(2);
+        // Unselected candidates rank after selected ones.
+        let unselected = !selection.nodes.contains(&old_node);
+        if best.is_none_or(|(u, d, _, _)| (unselected, distance) < (u, d)) {
+            best = Some((unselected, distance, old_node, node));
+        }
+    }
+    let (_, _, old_node, node) = best?;
+    let before = old_layout.center(old_node);
+    let after = layout.center(node);
+    Some([after[0] - before[0], after[1] - before[1]])
 }

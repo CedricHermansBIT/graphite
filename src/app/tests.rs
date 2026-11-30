@@ -308,3 +308,67 @@ fn movement_undo_redo_restores_exact_positions() {
         assert_eq!(layout_snapshot.positions, changed);
     }
 }
+
+#[test]
+fn filter_rebuild_keeps_selection_view_and_cached_geometry() {
+    let directory = tempfile::tempdir().unwrap();
+    let context = Context::default();
+    let mut app = loaded_app(&context, directory.path());
+    let (old_view, old_layout) = match &app.load_state {
+        LoadState::Loaded {
+            view,
+            layout_snapshot,
+            layout_cache,
+            ..
+        } => {
+            assert!(layout_cache.is_none(), "fresh loads start without a cache");
+            (view.clone(), layout_snapshot.clone())
+        }
+        _ => unreachable!(),
+    };
+    // Select every segment of the first (largest) component, then hide the
+    // last component with a top-N filter.
+    let kept: Vec<usize> = old_view.components[0].nodes.clone();
+    let kept_segments: Vec<usize> = kept.iter().map(|&n| old_view.nodes[n].seg_idx).collect();
+    app.core.selection.nodes.extend(kept.iter().copied());
+    app.core.pending_fit = false;
+    app.core.zoom = 1.7;
+    app.core.pan = Vec2::new(12.0, -8.0);
+    app.core.filter.top_components = old_view.components.len() - 1;
+    app.rebuild_view();
+    assert!(matches!(&app.load_state, LoadState::Loading(job) if job.is_rebuild()));
+    settle(&mut app, &context);
+
+    let LoadState::Loaded {
+        view,
+        layout_snapshot,
+        layout_cache,
+        ..
+    } = &app.load_state
+    else {
+        panic!("{}", app.core.status_msg)
+    };
+    assert!(layout_cache.is_some());
+    assert_eq!(view.components.len(), old_view.components.len() - 1);
+    assert_eq!(app.core.zoom, 1.7, "zoom is kept when geometry is reused");
+    assert!(!app.core.pending_fit);
+    let mapped: std::collections::HashSet<usize> = kept_segments
+        .iter()
+        .map(|segment| view.seg_to_node[segment])
+        .collect();
+    assert_eq!(app.core.selection.nodes, mapped);
+    // The anchored segment stays at the same screen position.
+    let old_node = kept[0];
+    let new_node = view.seg_to_node[&kept_segments[0]];
+    let before = old_layout.center(old_node);
+    let after = layout_snapshot.center(new_node);
+    let pan = Vec2::new(12.0, -8.0);
+    let screen_before = Vec2::new(before[0], before[1]) * 1.7 + pan;
+    let screen_after = Vec2::new(after[0], after[1]) * 1.7 + app.core.pan;
+    assert!((screen_before - screen_after).length() < 0.01);
+    assert!(
+        app.core.status_msg.contains("kept positions"),
+        "{}",
+        app.core.status_msg
+    );
+}

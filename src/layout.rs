@@ -1,9 +1,11 @@
 use rayon::prelude::*;
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashSet};
+use std::collections::BinaryHeap;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::{Arc, OnceLock};
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::{Arc, Mutex};
+use std::sync::{Condvar, Mutex};
 
 use crate::gfa::Strand;
 use crate::graph::{EdgeKind, ViewGraph};
@@ -90,18 +92,79 @@ const PACK_TARGET_ASPECT: f32 = 1.35;
 const PACK_CELL_SCALE: f32 = 0.75;
 const PACK_PADDING_CELLS: i32 = 1;
 
-#[derive(Clone, Copy, Debug)]
-struct PbdDistanceConstraint {
-    a: usize,
-    b: usize,
-    rest: f32,
+/// Sentinel for "no index" in the compact u32 tables below.
+const NO_INDEX: u32 = u32::MAX;
+
+/// Compressed sparse rows: row `r` holds `values[offsets[r]..offsets[r + 1]]`.
+/// Replaces per-row `Vec`s, which cost a 24-byte header plus a heap block for
+/// every node, particle or component on million-segment graphs.
+#[derive(Default)]
+struct Csr {
+    offsets: Vec<u32>,
+    values: Vec<u32>,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct PbdBendConstraint {
-    a: usize,
-    b: usize,
-    rest: f32,
+impl Csr {
+    #[inline]
+    fn row(&self, row: usize) -> &[u32] {
+        &self.values[csr_range(&self.offsets, row)]
+    }
+
+    #[inline]
+    fn row_len(&self, row: usize) -> usize {
+        (self.offsets[row + 1] - self.offsets[row]) as usize
+    }
+
+    /// Stable counting sort of `(row, value)` pairs. `pairs` is called twice
+    /// (count, then fill), so it must yield the same sequence both times.
+    fn from_pairs<I>(rows: usize, pairs: impl Fn() -> I) -> Self
+    where
+        I: Iterator<Item = (usize, u32)>,
+    {
+        let mut offsets = vec![0u32; rows + 1];
+        for (row, _) in pairs() {
+            offsets[row + 1] += 1;
+        }
+        for row in 0..rows {
+            offsets[row + 1] += offsets[row];
+        }
+        let mut cursor = offsets[..rows].to_vec();
+        let mut values = vec![0u32; offsets[rows] as usize];
+        for (row, value) in pairs() {
+            values[cursor[row] as usize] = value;
+            cursor[row] += 1;
+        }
+        Self { offsets, values }
+    }
+
+    /// Sort and deduplicate every row in place, compacting the storage.
+    fn sort_dedup_rows(&mut self) {
+        let rows = self.offsets.len() - 1;
+        let mut write = 0usize;
+        let mut read_start = 0usize;
+        for row in 0..rows {
+            let read_end = self.offsets[row + 1] as usize;
+            self.values[read_start..read_end].sort_unstable();
+            let row_start = write;
+            for read in read_start..read_end {
+                let value = self.values[read];
+                if write == row_start || self.values[write - 1] != value {
+                    self.values[write] = value;
+                    write += 1;
+                }
+            }
+            self.offsets[row] = row_start as u32;
+            read_start = read_end;
+        }
+        self.offsets[rows] = write as u32;
+        self.values.truncate(write);
+        self.values.shrink_to_fit();
+    }
+}
+
+#[inline]
+fn csr_range(offsets: &[u32], row: usize) -> Range<usize> {
+    offsets[row] as usize..offsets[row + 1] as usize
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -130,14 +193,14 @@ impl PartialOrd for HeapState {
     }
 }
 
-fn polygon_signed_area(positions: &[Pos2], path: &[usize]) -> f32 {
+fn polygon_signed_area(positions: &[Pos2], path: &[u32]) -> f32 {
     if path.len() < 3 {
         return 0.0;
     }
     let mut twice_area = 0.0_f32;
     for index in 0..path.len() {
-        let a = positions[path[index]];
-        let b = positions[path[(index + 1) % path.len()]];
+        let a = positions[path[index] as usize];
+        let b = positions[path[(index + 1) % path.len()] as usize];
         twice_area += a[0] * b[1] - b[0] * a[1];
     }
     twice_area * 0.5
@@ -145,7 +208,7 @@ fn polygon_signed_area(positions: &[Pos2], path: &[usize]) -> f32 {
 
 fn preserve_ring_area(
     positions: &mut [Pos2],
-    path: &[usize],
+    path: &[u32],
     target_area: f32,
     pinned: usize,
     stiffness: f32,
@@ -160,8 +223,8 @@ fn preserve_ring_area(
 
     let mut center = [0.0_f32; 2];
     for &pi in path {
-        center[0] += positions[pi][0];
-        center[1] += positions[pi][1];
+        center[0] += positions[pi as usize][0];
+        center[1] += positions[pi as usize][1];
     }
     center[0] /= path.len() as f32;
     center[1] /= path.len() as f32;
@@ -169,6 +232,7 @@ fn preserve_ring_area(
     let desired_scale = (target_area.abs() / current.abs()).sqrt();
     let scale = (1.0 + (desired_scale - 1.0) * stiffness).clamp(0.95, 1.05);
     for &pi in path {
+        let pi = pi as usize;
         if pi == pinned {
             continue;
         }
@@ -421,10 +485,10 @@ fn unit_hash(value: u64) -> f32 {
 
 #[allow(clippy::too_many_arguments)]
 fn seed_linear_component(
-    comp: &[usize],
+    comp: &[u32],
     component_index: usize,
     graph: &ViewGraph,
-    ends: &[Vec<usize>],
+    ends: &Csr,
     node_pts_start: &[usize],
     node_pts_count: &[usize],
     positions: &mut [Pos2],
@@ -433,8 +497,8 @@ fn seed_linear_component(
 ) {
     let Some(mut entry) = comp
         .iter()
-        .flat_map(|&node| [2 * node, 2 * node + 1])
-        .filter(|&endpoint| ends[endpoint].is_empty())
+        .flat_map(|&node| [2 * node as usize, 2 * node as usize + 1])
+        .filter(|&endpoint| ends.row_len(endpoint) == 0)
         .min()
     else {
         return;
@@ -487,14 +551,13 @@ fn seed_linear_component(
 
         visited += 1;
         let exit = entry ^ 1;
-        if ends[exit].is_empty() {
+        if ends.row_len(exit) == 0 {
             break;
         }
         advance(graph_edge_desired, &mut position, &mut distance);
-        entry = ends[exit][0];
+        entry = ends.row(exit)[0] as usize;
     }
 }
-
 // ── Layout ───────────────────────────────────────────────────────────────────
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -529,6 +592,251 @@ impl LayoutBackend {
     }
 }
 
+/// Physics point where an edge leaves `node` on `strand`.
+#[inline]
+fn edge_from_point(starts: &[usize], counts: &[usize], node: usize, strand: Strand) -> usize {
+    match strand {
+        Strand::Forward => starts[node] + counts[node] - 1,
+        Strand::Reverse => starts[node],
+    }
+}
+
+/// Physics point where an edge enters `node` on `strand`.
+#[inline]
+fn edge_to_point(starts: &[usize], counts: &[usize], node: usize, strand: Strand) -> usize {
+    match strand {
+        Strand::Forward => starts[node],
+        Strand::Reverse => starts[node] + counts[node] - 1,
+    }
+}
+
+fn link_desired(kind: EdgeKind, graph_edge_desired: f32) -> f32 {
+    match kind {
+        EdgeKind::Jump {
+            distance: Some(distance),
+            ..
+        } if distance > 0 => graph_edge_desired + distance as f32 * 0.1,
+        _ => graph_edge_desired,
+    }
+}
+
+/// Force-directed springs in SoA layout. Only the fallback relaxation in
+/// [`Layout::step`] uses them, so they are built on first use rather than for
+/// every layout (they were ~45 bytes per physics point).
+struct Springs {
+    a: Vec<u32>,
+    b: Vec<u32>,
+    desired: Vec<f32>,
+    stiff: Vec<f32>,
+}
+
+impl Springs {
+    fn build(graph: &ViewGraph, starts: &[usize], counts: &[usize], topo: &Topology) -> Self {
+        let n = starts.len();
+        let graph_edge_desired = topo.physics_spacing * GRAPH_EDGE_RATIO;
+        let mut springs = Self {
+            a: Vec::new(),
+            b: Vec::new(),
+            desired: Vec::new(),
+            stiff: Vec::new(),
+        };
+        let mut push = |a: usize, b: usize, desired: f32, stiff: f32| {
+            springs.a.push(a as u32);
+            springs.b.push(b as u32);
+            springs.desired.push(desired);
+            springs.stiff.push(stiff);
+        };
+        for ni in 0..n {
+            if topo.node_fixed(ni) {
+                continue;
+            }
+            let vl = graph.nodes[ni].visual_len;
+            let npts = counts[ni];
+            let seg_len = if npts > 1 { vl / (npts - 1) as f32 } else { vl };
+            let ps = starts[ni];
+            for j in 0..npts.saturating_sub(1) {
+                push(ps + j, ps + j + 1, seg_len, SPRING_INTERNAL);
+            }
+            for j in 0..npts.saturating_sub(2) {
+                push(ps + j, ps + j + 2, seg_len * 2.0, SPRING_BEND);
+            }
+        }
+        for edge in &graph.edges {
+            let (u, v) = (edge.from, edge.to);
+            if u >= n || v >= n || topo.node_fixed(u) {
+                continue;
+            }
+            let pu = edge_from_point(starts, counts, u, edge.from_strand);
+            let pv = edge_to_point(starts, counts, v, edge.to_strand);
+            let desired = link_desired(edge.kind, graph_edge_desired);
+            push(pu, pv, desired, SPRING_LINK);
+            if topo.linear[topo.node_component(u)] && u != v {
+                let u_inner = if pu == starts[u] { pu + 1 } else { pu - 1 };
+                let v_inner = if pv == starts[v] { pv + 1 } else { pv - 1 };
+                let u_step = graph.nodes[u].visual_len / (counts[u] - 1) as f32;
+                let v_step = graph.nodes[v].visual_len / (counts[v] - 1) as f32;
+                push(
+                    u_inner,
+                    v_inner,
+                    u_step + desired + v_step,
+                    SPRING_LINEAR_BEND,
+                );
+            }
+        }
+        springs.a.shrink_to_fit();
+        springs.b.shrink_to_fit();
+        springs.desired.shrink_to_fit();
+        springs.stiff.shrink_to_fit();
+        springs
+    }
+}
+
+/// Immutable interaction topology of one view graph. The UI snapshot, the
+/// background worker and runner restarts after undo share one copy through an
+/// `Arc`; only positions and small scratch state are per copy.
+struct Topology {
+    physics_spacing: f32,
+    /// Physics point → owning view node.
+    phys_to_node: Vec<u32>,
+    /// Physics point → index within its node's chain (saturating at 255).
+    phys_chain_idx: Vec<u8>,
+    /// View node → component.
+    comp_ids: Vec<u32>,
+    /// Component → nodes, in discovery order.
+    components: Csr,
+    circular: Vec<bool>,
+    linear: Vec<bool>,
+    fixed: Vec<bool>,
+    /// Number of points in non-fixed components (the force-directed set).
+    active_count: usize,
+    /// Generic PBD interaction graph used for linear, branched, circular and
+    /// isolated components. Distance constraints include both within-contig
+    /// links and GFA links; bend constraints exist only inside contigs.
+    /// Constraints are grouped by component, keeping creation order inside
+    /// each component, so a component's constraints are one contiguous range.
+    pbd_distances: Vec<[u32; 2]>,
+    pbd_distance_offsets: Vec<u32>,
+    pbd_bends: Vec<[u32; 2]>,
+    pbd_bend_offsets: Vec<u32>,
+    /// Per particle: `[neighbour, distance constraint]` pairs.
+    pbd_adjacency_offsets: Vec<u32>,
+    pbd_adjacency: Vec<[u32; 2]>,
+    /// Ordered closed paths of circular components (empty rows otherwise).
+    ring_paths: Csr,
+    springs: OnceLock<Springs>,
+}
+
+impl Topology {
+    fn empty() -> Self {
+        Self {
+            physics_spacing: BANDAGE_NODE_SEGMENT_LENGTH,
+            phys_to_node: Vec::new(),
+            phys_chain_idx: Vec::new(),
+            comp_ids: Vec::new(),
+            components: Csr {
+                offsets: vec![0],
+                values: Vec::new(),
+            },
+            circular: Vec::new(),
+            linear: Vec::new(),
+            fixed: Vec::new(),
+            active_count: 0,
+            pbd_distances: Vec::new(),
+            pbd_distance_offsets: vec![0],
+            pbd_bends: Vec::new(),
+            pbd_bend_offsets: vec![0],
+            pbd_adjacency_offsets: vec![0],
+            pbd_adjacency: Vec::new(),
+            ring_paths: Csr {
+                offsets: vec![0],
+                values: Vec::new(),
+            },
+            springs: OnceLock::new(),
+        }
+    }
+
+    #[inline]
+    fn component_count(&self) -> usize {
+        self.circular.len()
+    }
+
+    #[inline]
+    fn component_nodes(&self, ci: usize) -> &[u32] {
+        self.components.row(ci)
+    }
+
+    #[inline]
+    fn node_component(&self, node: usize) -> usize {
+        self.comp_ids[node] as usize
+    }
+
+    #[inline]
+    fn point_component(&self, pi: usize) -> usize {
+        self.comp_ids[self.phys_to_node[pi] as usize] as usize
+    }
+
+    #[inline]
+    fn node_fixed(&self, node: usize) -> bool {
+        self.fixed[self.node_component(node)]
+    }
+
+    #[inline]
+    fn distance_range(&self, ci: usize) -> Range<usize> {
+        csr_range(&self.pbd_distance_offsets, ci)
+    }
+
+    #[inline]
+    fn bend_range(&self, ci: usize) -> Range<usize> {
+        csr_range(&self.pbd_bend_offsets, ci)
+    }
+
+    #[inline]
+    fn adjacency(&self, pi: usize) -> &[[u32; 2]] {
+        &self.pbd_adjacency[csr_range(&self.pbd_adjacency_offsets, pi)]
+    }
+}
+
+/// PBD rest geometry captured from settled positions. It is replaced (never
+/// mutated in place) when positions are restored, so the shared topology needs
+/// no copy-on-write.
+#[derive(Default)]
+struct PbdRest {
+    distances: Vec<f32>,
+    bends: Vec<f32>,
+    ring_area: Vec<f32>,
+}
+
+/// Per-copy interaction scratch. Buffers are allocated on first use: the UI
+/// snapshot never relaxes and only allocates `drag_lra` when the user grabs.
+#[derive(Clone, Default)]
+struct Scratch {
+    drag_anchor: Option<usize>,
+    drag_component: Option<usize>,
+    drag_lra: Vec<f32>,
+    /// Reusable displacement buffer — zeroed at the start of each step.
+    disp: Vec<Pos2>,
+    /// Low-pass filtered drag force from the previous iteration. This smooths
+    /// competing spring directions at branch points without reducing the
+    /// long-range pull on connected segments.
+    prev_drag_force: Vec<Pos2>,
+    grid: GridIndex,
+}
+
+/// How much geometry a filter rebuild could take from a [`LayoutCache`].
+#[derive(Clone, Debug, Default)]
+pub struct ReuseReport {
+    pub reused_components: usize,
+    pub components: usize,
+    /// Per view node: its points were copied from the cache.
+    pub node_reused: Vec<bool>,
+}
+
+impl ReuseReport {
+    pub fn reused_any(&self) -> bool {
+        self.reused_components > 0
+    }
+}
+
 #[derive(Clone)]
 pub struct Layout {
     /// All physics-node positions, packed by segment.
@@ -536,55 +844,13 @@ pub struct Layout {
 
     /// For GFA node `ni`:
     ///   physics nodes at positions[node_pts_start[ni] .. node_pts_start[ni]+node_pts_count[ni]]
-    pub node_pts_start: Vec<usize>,
-    pub node_pts_count: Vec<usize>,
+    pub node_pts_start: Arc<[usize]>,
+    pub node_pts_count: Arc<[usize]>,
 
-    /// Springs in SoA layout for cache-friendly iteration.
-    /// (a, b, desired, stiffness) — using u32 indices to halve spring data size.
-    springs_a: Vec<u32>,
-    springs_b: Vec<u32>,
-    springs_desired: Vec<f32>,
-    springs_stiff: Vec<f32>,
-
-    /// Maps every physics-node index → its GFA-node index.
-    phys_to_node: Vec<u32>,
-
-    /// Maps every physics-node index → its position within its chain (0 = first node).
-    phys_chain_idx: Vec<u8>,
-
-    /// Component id for each GFA node.
-    comp_ids: Vec<usize>,
-    components: Vec<Vec<usize>>,
-    circular: Vec<bool>,
-    linear: Vec<bool>,
-    fixed: Vec<bool>,
-    /// Generic PBD interaction graph used for linear, branched, circular and
-    /// isolated components. Distance constraints include both within-contig
-    /// links and GFA links; bend constraints exist only inside contigs.
-    pbd_distances: Vec<PbdDistanceConstraint>,
-    pbd_bends: Vec<PbdBendConstraint>,
-    pbd_component_distances: Vec<Vec<usize>>,
-    pbd_component_bends: Vec<Vec<usize>>,
-    pbd_particles: Vec<Vec<usize>>,
-    pbd_adjacency: Vec<Vec<(usize, f32)>>,
-    pbd_ring_paths: Vec<Vec<usize>>,
-    pbd_ring_area: Vec<f32>,
-    drag_anchor: Option<usize>,
-    drag_lra: Vec<f32>,
-
-    physics_spacing: f32,
-    active_points: Vec<usize>,
-    grid: GridIndex,
+    topo: Arc<Topology>,
+    rest: Arc<PbdRest>,
+    scratch: Scratch,
     user_positioned: bool,
-    drag_component: Option<usize>,
-
-    /// Reusable displacement buffer — zeroed at the start of each step.
-    disp: Vec<Pos2>,
-
-    /// Low-pass filtered drag force from the previous iteration. This smooths
-    /// competing spring directions at branch points without reducing the
-    /// long-range pull on connected segments.
-    prev_drag_force: Vec<Pos2>,
 
     revision: usize,
     pub iteration: usize,
@@ -707,6 +973,44 @@ impl Layout {
         &self.positions[s..s + c]
     }
 
+    /// Heap bytes held by this copy and by the topology it shares, for
+    /// memory diagnostics: `(per_copy, shared)`.
+    #[cfg(test)]
+    pub fn heap_bytes(&self) -> (usize, usize) {
+        fn v<T>(x: &Vec<T>) -> usize {
+            x.capacity() * std::mem::size_of::<T>()
+        }
+        let s = &self.scratch;
+        let grid = s.grid.heads.capacity() * (std::mem::size_of::<((u32, i32, i32), u32)>() + 1)
+            + v(&s.grid.entries);
+        let per_copy =
+            v(&self.positions) + v(&s.drag_lra) + v(&s.disp) + v(&s.prev_drag_force) + grid;
+        let t = &*self.topo;
+        let csr = |c: &Csr| v(&c.offsets) + v(&c.values);
+        let springs = t
+            .springs
+            .get()
+            .map_or(0, |s| v(&s.a) + v(&s.b) + v(&s.desired) + v(&s.stiff));
+        let shared = (self.node_pts_start.len() + self.node_pts_count.len()) * 8
+            + v(&t.phys_to_node)
+            + v(&t.phys_chain_idx)
+            + v(&t.comp_ids)
+            + csr(&t.components)
+            + v(&t.circular) * 3
+            + v(&t.pbd_distances)
+            + v(&t.pbd_distance_offsets)
+            + v(&t.pbd_bends)
+            + v(&t.pbd_bend_offsets)
+            + v(&t.pbd_adjacency_offsets)
+            + v(&t.pbd_adjacency)
+            + csr(&t.ring_paths)
+            + springs
+            + v(&self.rest.distances)
+            + v(&self.rest.bends)
+            + v(&self.rest.ring_area);
+        (per_copy, shared)
+    }
+
     // ── Constructor ───────────────────────────────────────────────────────────
 
     #[cfg(test)]
@@ -727,7 +1031,20 @@ impl Layout {
         backend: LayoutBackend,
         cancel: &AtomicBool,
     ) -> anyhow::Result<Self> {
-        Self::initialize(graph, backend, cancel, None)
+        Self::initialize(graph, backend, cancel, None, None).map(|(layout, _)| layout)
+    }
+
+    /// Lay out a filtered view, copying the cached geometry of every component
+    /// whose segments were all laid out together before (same coordinate
+    /// frame, same point counts). Only the remaining components are solved;
+    /// then everything is packed. Deterministic for a given graph and cache.
+    pub fn try_new_reusing(
+        graph: &ViewGraph,
+        backend: LayoutBackend,
+        cancel: &AtomicBool,
+        cache: &LayoutCache,
+    ) -> anyhow::Result<(Self, ReuseReport)> {
+        Self::initialize(graph, backend, cancel, None, Some(cache))
     }
 
     /// Rebuild interaction topology without solving or packing saved geometry.
@@ -736,7 +1053,23 @@ impl Layout {
         positions: &[Pos2],
         cancel: &AtomicBool,
     ) -> anyhow::Result<Self> {
-        Self::initialize(graph, LayoutBackend::Rust, cancel, Some(positions))
+        Self::initialize(graph, LayoutBackend::Rust, cancel, Some(positions), None)
+            .map(|(layout, _)| layout)
+    }
+
+    fn empty() -> Self {
+        Self {
+            positions: Vec::new(),
+            node_pts_start: Arc::from(Vec::new()),
+            node_pts_count: Arc::from(Vec::new()),
+            topo: Arc::new(Topology::empty()),
+            rest: Arc::new(PbdRest::default()),
+            scratch: Scratch::default(),
+            user_positioned: false,
+            revision: 0,
+            iteration: 0,
+            converged: false,
+        }
     }
 
     fn initialize(
@@ -744,7 +1077,8 @@ impl Layout {
         backend: LayoutBackend,
         cancel: &AtomicBool,
         saved_positions: Option<&[Pos2]>,
-    ) -> anyhow::Result<Self> {
+        cache: Option<&LayoutCache>,
+    ) -> anyhow::Result<(Self, ReuseReport)> {
         check_cancel(cancel)?;
         let n = graph.nodes.len();
         if n == 0 {
@@ -752,133 +1086,92 @@ impl Layout {
                 saved_positions.is_none_or(|p| p.is_empty()),
                 "Saved layout has an incompatible position count"
             );
-            return Ok(Self {
-                positions: Vec::new(),
-                node_pts_start: Vec::new(),
-                node_pts_count: Vec::new(),
-                springs_a: Vec::new(),
-                springs_b: Vec::new(),
-                springs_desired: Vec::new(),
-                springs_stiff: Vec::new(),
-                phys_to_node: Vec::new(),
-                phys_chain_idx: Vec::new(),
-                comp_ids: Vec::new(),
-                components: Vec::new(),
-                circular: Vec::new(),
-                linear: Vec::new(),
-                fixed: Vec::new(),
-                pbd_distances: Vec::new(),
-                pbd_bends: Vec::new(),
-                pbd_component_distances: Vec::new(),
-                pbd_component_bends: Vec::new(),
-                pbd_particles: Vec::new(),
-                pbd_adjacency: Vec::new(),
-                pbd_ring_paths: Vec::new(),
-                pbd_ring_area: Vec::new(),
-                drag_anchor: None,
-                drag_lra: Vec::new(),
-                physics_spacing: BANDAGE_NODE_SEGMENT_LENGTH,
-                active_points: Vec::new(),
-                grid: GridIndex::default(),
-                user_positioned: false,
-                drag_component: None,
-                disp: Vec::new(),
-                prev_drag_force: Vec::new(),
-                revision: 0,
-                iteration: 0,
-                converged: false,
-            });
+            return Ok((Self::empty(), ReuseReport::default()));
         }
-
-        let physics_spacing = bandage_equivalent_spacing(graph);
-        let graph_edge_desired = physics_spacing * GRAPH_EDGE_RATIO;
+        anyhow::ensure!(
+            n < (NO_INDEX / 2) as usize,
+            "Graph has too many segments for the layout index width"
+        );
+        let valid_edges = || graph.edges.iter().filter(move |e| e.from < n && e.to < n);
 
         // ── Connected components ──────────────────────────────────────────────
-        let adj = graph.build_adjacency();
+        // Neighbour order follows edge order, matching the former
+        // Vec-per-node adjacency so traversal (and the layout) is unchanged.
+        let adjacency = Csr::from_pairs(n, || {
+            valid_edges().flat_map(|e| [(e.from, e.to as u32), (e.to, e.from as u32)])
+        });
+        check_cancel(cancel)?;
         let mut visited = vec![false; n];
-        let mut components: Vec<Vec<usize>> = Vec::new();
+        let mut comp_offsets = vec![0u32];
+        let mut comp_nodes: Vec<u32> = Vec::with_capacity(n);
+        let mut stack: Vec<u32> = Vec::new();
         for i in 0..n {
-            check_cancel(cancel)?;
+            if i & 1023 == 0 {
+                check_cancel(cancel)?;
+            }
             if visited[i] {
                 continue;
             }
-            let mut comp = Vec::new();
-            let mut stack = vec![i];
+            stack.push(i as u32);
             while let Some(v) = stack.pop() {
-                check_cancel(cancel)?;
+                let v = v as usize;
                 if visited[v] {
                     continue;
                 }
                 visited[v] = true;
-                comp.push(v);
-                for &(nb, _) in &adj[v] {
-                    if !visited[nb] {
+                comp_nodes.push(v as u32);
+                for &nb in adjacency.row(v) {
+                    if !visited[nb as usize] {
                         stack.push(nb);
                     }
                 }
             }
-            components.push(comp);
+            comp_offsets.push(comp_nodes.len() as u32);
         }
+        drop(visited);
+        drop(stack);
         // ViewGraph already groups components in the user-selected order.
         // The scan above discovers them in that same order; preserve it for
         // top-left to bottom-right packing.
-        let mut comp_ids = vec![0usize; n];
-        for (ci, comp) in components.iter().enumerate() {
-            check_cancel(cancel)?;
-            for &v in comp {
-                comp_ids[v] = ci;
+        let components = Csr {
+            offsets: comp_offsets,
+            values: comp_nodes,
+        };
+        let component_count = components.offsets.len() - 1;
+        let mut comp_ids = vec![0u32; n];
+        for ci in 0..component_count {
+            for &v in components.row(ci) {
+                comp_ids[v as usize] = ci as u32;
             }
         }
 
-        // ── Physics-node count per segment ────────────────────────────────────
-        // Match Bandage's ceil(drawn_len / nodeSegmentLength) + 1 sampling,
-        // translated back into Graphite's visible coordinate scale.
-        let mut node_pts_count = vec![2usize; n];
-        for (ni, count) in node_pts_count.iter_mut().enumerate() {
-            check_cancel(cancel)?;
-            let vl = graph.nodes[ni].visual_len;
-            *count = ((vl / physics_spacing).ceil() as usize + 1).clamp(2, MAX_PTS);
-        }
-        let total_pts: usize = node_pts_count.iter().sum();
-
-        let mut node_pts_start = vec![0usize; n];
-        let mut offset = 0usize;
-        for ni in 0..n {
-            check_cancel(cancel)?;
-            node_pts_start[ni] = offset;
-            offset += node_pts_count[ni];
-        }
-        debug_assert_eq!(offset, total_pts);
-
         // Endpoint adjacency preserves GFA orientation and recognises self-loops
         // and two-segment circles as well as ordinary rings.
-        let mut ends = vec![Vec::new(); 2 * n];
-        for e in &graph.edges {
-            check_cancel(cancel)?;
-            let a = 2 * e.from + usize::from(matches!(e.from_strand, Strand::Forward));
-            let b = 2 * e.to + usize::from(matches!(e.to_strand, Strand::Reverse));
-            ends[a].push(b);
-            ends[b].push(a);
-        }
-        for neighbours in &mut ends {
-            neighbours.sort_unstable();
-            neighbours.dedup();
-        }
-        let circular: Vec<bool> = components
-            .iter()
-            .map(|comp| {
-                comp.iter()
-                    .all(|&v| ends[2 * v].len() == 1 && ends[2 * v + 1].len() == 1)
+        let mut ends = Csr::from_pairs(2 * n, || {
+            valid_edges().flat_map(|e| {
+                let a = 2 * e.from + usize::from(matches!(e.from_strand, Strand::Forward));
+                let b = 2 * e.to + usize::from(matches!(e.to_strand, Strand::Reverse));
+                [(a, b as u32), (b, a as u32)]
+            })
+        });
+        ends.sort_dedup_rows();
+        check_cancel(cancel)?;
+        let circular: Vec<bool> = (0..component_count)
+            .map(|ci| {
+                components.row(ci).iter().all(|&v| {
+                    let v = v as usize;
+                    ends.row_len(2 * v) == 1 && ends.row_len(2 * v + 1) == 1
+                })
             })
             .collect();
-        let linear: Vec<bool> = components
-            .iter()
-            .map(|comp| {
+        let linear: Vec<bool> = (0..component_count)
+            .map(|ci| {
                 let mut open_ends = 0usize;
-                let no_branches = comp.iter().all(|&v| {
+                let no_branches = components.row(ci).iter().all(|&v| {
+                    let v = v as usize;
                     for endpoint in [2 * v, 2 * v + 1] {
-                        open_ends += usize::from(ends[endpoint].is_empty());
-                        if ends[endpoint].len() > 1 {
+                        open_ends += usize::from(ends.row_len(endpoint) == 0);
+                        if ends.row_len(endpoint) > 1 {
                             return false;
                         }
                     }
@@ -887,143 +1180,246 @@ impl Layout {
                 no_branches && open_ends == 2
             })
             .collect();
-        let fixed: Vec<bool> = components
-            .iter()
-            .enumerate()
-            .map(|(ci, comp)| circular[ci] || (comp.len() == 1 && adj[comp[0]].is_empty()))
+        let fixed: Vec<bool> = (0..component_count)
+            .map(|ci| {
+                let comp = components.row(ci);
+                circular[ci] || (comp.len() == 1 && adjacency.row_len(comp[0] as usize) == 0)
+            })
             .collect();
-        // Even short circular contigs need enough samples to look round.
-        for (ci, comp) in components.iter().enumerate() {
-            check_cancel(cancel)?;
-            if circular[ci] {
-                for &v in comp {
-                    node_pts_count[v] = node_pts_count[v].max((32 / comp.len()).clamp(2, 32));
+
+        // ── Physics-node count per segment ────────────────────────────────────
+        // Match Bandage's ceil(drawn_len / nodeSegmentLength) + 1 sampling,
+        // translated back into Graphite's visible coordinate scale. Even short
+        // circular contigs need enough samples to look round.
+        let point_counts = |spacing: f32| -> Vec<usize> {
+            let mut counts: Vec<usize> = graph
+                .nodes
+                .iter()
+                .map(|node| ((node.visual_len / spacing).ceil() as usize + 1).clamp(2, MAX_PTS))
+                .collect();
+            for (ci, &is_circular) in circular.iter().enumerate() {
+                if is_circular {
+                    let comp = components.row(ci);
+                    for &v in comp {
+                        let v = v as usize;
+                        counts[v] = counts[v].max((32 / comp.len()).clamp(2, 32));
+                    }
                 }
             }
+            counts
+        };
+
+        // A rebuild keeps the previous spacing when it can reuse geometry, so
+        // reused and newly solved components share one visual scale and the
+        // cached point counts stay valid. Otherwise this is a fresh layout.
+        let mut reused: Vec<bool> = Vec::new();
+        let mut chosen = None;
+        if let Some(cache) = cache
+            && saved_positions.is_none()
+        {
+            let counts = point_counts(cache.physics_spacing);
+            let flags = cache.reusable_components(graph, &components, &counts);
+            if flags.iter().any(|&flag| flag) {
+                reused = flags;
+                chosen = Some((cache.physics_spacing, counts));
+            }
         }
-        let mut total_pts = 0;
+        let (physics_spacing, node_pts_count) = match chosen {
+            Some(chosen) => chosen,
+            None => {
+                let spacing = bandage_equivalent_spacing(graph);
+                (spacing, point_counts(spacing))
+            }
+        };
+        let is_reused = |ci: usize| reused.get(ci).copied().unwrap_or(false);
+        let graph_edge_desired = physics_spacing * GRAPH_EDGE_RATIO;
+
+        let mut node_pts_start = vec![0usize; n];
+        let mut total_pts = 0usize;
         for v in 0..n {
-            check_cancel(cancel)?;
             node_pts_start[v] = total_pts;
             total_pts += node_pts_count[v];
         }
+        anyhow::ensure!(
+            total_pts < NO_INDEX as usize,
+            "This graph needs {total_pts} layout points, above the index width"
+        );
         #[cfg(target_arch = "wasm32")]
         anyhow::ensure!(
             total_pts <= MAX_WEB_PHYSICS_POINTS,
             "This graph needs {total_pts} layout points, above the browser limit of {MAX_WEB_PHYSICS_POINTS}; use desktop Graphite"
         );
+        check_cancel(cancel)?;
+
         let mut positions = vec![[0.0; 2]; total_pts];
-        // Allocate traversal state once, not once per component.
-        let mut depth = vec![usize::MAX; n];
-        let mut reverse = vec![false; n];
-        for (ci, comp) in components.iter().enumerate() {
-            check_cancel(cancel)?;
-            if circular[ci] {
-                let circumference: f32 = comp
-                    .iter()
-                    .map(|&v| graph.nodes[v].visual_len.max(physics_spacing) + graph_edge_desired)
-                    .sum();
-                let radius = circumference / std::f32::consts::TAU;
-                let mut entry = comp[0] * 2;
-                let mut distance = 0.0;
-                for _ in 0..comp.len() {
-                    let v = entry / 2;
-                    let len = graph.nodes[v].visual_len.max(physics_spacing);
-                    let count = node_pts_count[v];
-                    for j in 0..count {
-                        let angle = (distance + len * j as f32 / (count - 1) as f32) / radius;
-                        let index = if entry % 2 == 0 { j } else { count - 1 - j };
-                        positions[node_pts_start[v] + index] =
-                            [radius * angle.cos(), radius * angle.sin()];
+        if saved_positions.is_none() {
+            // Allocate traversal state once, not once per component.
+            let mut depth = vec![usize::MAX; n];
+            let mut reverse = vec![false; n];
+            for ci in 0..component_count {
+                check_cancel(cancel)?;
+                let comp = components.row(ci);
+                if is_reused(ci) {
+                    let cache = cache.expect("reused components imply a cache");
+                    for &v in comp {
+                        let v = v as usize;
+                        let start = node_pts_start[v];
+                        cache.copy_points(
+                            graph.nodes[v].seg_idx,
+                            &mut positions[start..start + node_pts_count[v]],
+                        );
                     }
-                    distance += len + graph_edge_desired;
-                    entry = ends[entry ^ 1][0];
-                }
-            } else if linear[ci] {
-                seed_linear_component(
-                    comp,
-                    ci,
-                    graph,
-                    &ends,
-                    &node_pts_start,
-                    &node_pts_count,
-                    &mut positions,
-                    physics_spacing,
-                    graph_edge_desired,
-                );
-            } else {
-                // Start branching components at a tip; use compact, length-aware BFS columns
-                // for branching components.
-                let root = *comp.iter().min_by_key(|&&v| adj[v].len()).unwrap();
-                reverse[root] = ends[2 * root + 1].is_empty() && !ends[2 * root].is_empty();
-                let mut queue = vec![root];
-                depth[root] = 0;
-                let mut head = 0;
-                let mut widths: Vec<f32> = Vec::new();
-                let mut counts: Vec<usize> = Vec::new();
-                while head < queue.len() {
-                    check_cancel(cancel)?;
-                    let v = queue[head];
-                    head += 1;
-                    let d = depth[v];
-                    if widths.len() <= d {
-                        widths.push(0.0);
-                        counts.push(0);
+                } else if circular[ci] {
+                    let circumference: f32 = comp
+                        .iter()
+                        .map(|&v| {
+                            graph.nodes[v as usize].visual_len.max(physics_spacing)
+                                + graph_edge_desired
+                        })
+                        .sum();
+                    let radius = circumference / std::f32::consts::TAU;
+                    let mut entry = comp[0] as usize * 2;
+                    let mut distance = 0.0;
+                    for _ in 0..comp.len() {
+                        let v = entry / 2;
+                        let len = graph.nodes[v].visual_len.max(physics_spacing);
+                        let count = node_pts_count[v];
+                        for j in 0..count {
+                            let angle = (distance + len * j as f32 / (count - 1) as f32) / radius;
+                            let index = if entry.is_multiple_of(2) {
+                                j
+                            } else {
+                                count - 1 - j
+                            };
+                            positions[node_pts_start[v] + index] =
+                                [radius * angle.cos(), radius * angle.sin()];
+                        }
+                        distance += len + graph_edge_desired;
+                        entry = ends.row(entry ^ 1)[0] as usize;
                     }
-                    widths[d] = widths[d].max(graph.nodes[v].visual_len);
-                    counts[d] += 1;
-                    for endpoint in &ends[2 * v..2 * v + 2] {
-                        for &entry in endpoint {
-                            let nb = entry / 2;
-                            if depth[nb] == usize::MAX {
-                                depth[nb] = d + 1;
-                                reverse[nb] = entry % 2 == 1;
-                                queue.push(nb);
+                } else if linear[ci] {
+                    seed_linear_component(
+                        comp,
+                        ci,
+                        graph,
+                        &ends,
+                        &node_pts_start,
+                        &node_pts_count,
+                        &mut positions,
+                        physics_spacing,
+                        graph_edge_desired,
+                    );
+                } else {
+                    // Start branching components at a tip; use compact,
+                    // length-aware BFS columns for branching components.
+                    let root = *comp
+                        .iter()
+                        .min_by_key(|&&v| adjacency.row_len(v as usize))
+                        .unwrap() as usize;
+                    reverse[root] = ends.row_len(2 * root + 1) == 0 && ends.row_len(2 * root) != 0;
+                    let mut queue = vec![root];
+                    depth[root] = 0;
+                    let mut head = 0;
+                    let mut widths: Vec<f32> = Vec::new();
+                    let mut counts: Vec<usize> = Vec::new();
+                    while head < queue.len() {
+                        if head & 1023 == 0 {
+                            check_cancel(cancel)?;
+                        }
+                        let v = queue[head];
+                        head += 1;
+                        let d = depth[v];
+                        if widths.len() <= d {
+                            widths.push(0.0);
+                            counts.push(0);
+                        }
+                        widths[d] = widths[d].max(graph.nodes[v].visual_len);
+                        counts[d] += 1;
+                        for endpoint in [2 * v, 2 * v + 1] {
+                            for &entry in ends.row(endpoint) {
+                                let entry = entry as usize;
+                                let nb = entry / 2;
+                                if depth[nb] == usize::MAX {
+                                    depth[nb] = d + 1;
+                                    reverse[nb] = entry % 2 == 1;
+                                    queue.push(nb);
+                                }
                             }
                         }
                     }
-                }
-                let area: f32 = widths
-                    .iter()
-                    .zip(&counts)
-                    .map(|(&w, &count)| {
-                        (w + physics_spacing) * physics_spacing * 2.0 * count as f32
-                    })
-                    .sum();
-                let max_rows = (area.sqrt() / (physics_spacing * 2.0)).ceil().max(1.0) as usize;
-                let mut x = vec![0.0; widths.len()];
-                for d in 1..x.len() {
-                    x[d] = x[d - 1]
-                        + counts[d - 1].div_ceil(max_rows) as f32
-                            * (widths[d - 1] + physics_spacing);
-                }
-                let mut rows = vec![0; widths.len()];
-                for v in queue {
-                    let d = depth[v];
-                    let column = rows[d] / max_rows;
-                    let y = ((rows[d] % max_rows) as f32
-                        - (counts[d].min(max_rows) - 1) as f32 * 0.5)
-                        * physics_spacing
-                        * 2.0;
-                    rows[d] += 1;
-                    let count = node_pts_count[v];
-                    for j in 0..count {
-                        let index = if reverse[v] { count - 1 - j } else { j };
-                        positions[node_pts_start[v] + index] = [
-                            x[d] + column as f32 * (widths[d] + physics_spacing)
-                                + graph.nodes[v].visual_len * j as f32 / (count - 1) as f32,
-                            y,
-                        ];
+                    let area: f32 = widths
+                        .iter()
+                        .zip(&counts)
+                        .map(|(&w, &count)| {
+                            (w + physics_spacing) * physics_spacing * 2.0 * count as f32
+                        })
+                        .sum();
+                    let max_rows = (area.sqrt() / (physics_spacing * 2.0)).ceil().max(1.0) as usize;
+                    let mut x = vec![0.0; widths.len()];
+                    for d in 1..x.len() {
+                        x[d] = x[d - 1]
+                            + counts[d - 1].div_ceil(max_rows) as f32
+                                * (widths[d - 1] + physics_spacing);
+                    }
+                    let mut rows = vec![0; widths.len()];
+                    for v in queue {
+                        let d = depth[v];
+                        let column = rows[d] / max_rows;
+                        let y = ((rows[d] % max_rows) as f32
+                            - (counts[d].min(max_rows) - 1) as f32 * 0.5)
+                            * physics_spacing
+                            * 2.0;
+                        rows[d] += 1;
+                        let count = node_pts_count[v];
+                        for j in 0..count {
+                            let index = if reverse[v] { count - 1 - j } else { j };
+                            positions[node_pts_start[v] + index] = [
+                                x[d] + column as f32 * (widths[d] + physics_spacing)
+                                    + graph.nodes[v].visual_len * j as f32 / (count - 1) as f32,
+                                y,
+                            ];
+                        }
                     }
                 }
             }
         }
 
+        // Circular components get an ordered closed path for a weak area
+        // preservation constraint. Branched cyclic components deliberately do
+        // not: their topology is handled by generic graph constraints instead.
+        let ring_paths = {
+            let mut offsets = Vec::with_capacity(component_count + 1);
+            offsets.push(0u32);
+            let mut values = Vec::new();
+            for (ci, &is_circular) in circular.iter().enumerate() {
+                let comp = components.row(ci);
+                if is_circular && !comp.is_empty() {
+                    let mut entry = comp[0] as usize * 2;
+                    for _ in 0..comp.len() {
+                        let node = entry / 2;
+                        let start = node_pts_start[node];
+                        let range = (start..start + node_pts_count[node]).map(|p| p as u32);
+                        if entry.is_multiple_of(2) {
+                            values.extend(range);
+                        } else {
+                            values.extend(range.rev());
+                        }
+                        entry = ends.row(entry ^ 1)[0] as usize;
+                    }
+                }
+                offsets.push(values.len() as u32);
+            }
+            Csr { offsets, values }
+        };
+        // Release the construction-only adjacency before the solver allocates.
+        drop(ends);
+        drop(adjacency);
+        check_cancel(cancel)?;
+
         // ── Build phys_to_node and phys_chain_idx lookups ────────────────────
         let mut phys_to_node: Vec<u32> = vec![0u32; total_pts];
         let mut phys_chain_idx: Vec<u8> = vec![0u8; total_pts];
         for ni in 0..n {
-            check_cancel(cancel)?;
             let s = node_pts_start[ni];
             let c = node_pts_count[ni];
             for j in 0..c {
@@ -1031,190 +1427,121 @@ impl Layout {
                 phys_chain_idx[s + j] = j.min(255) as u8;
             }
         }
+        check_cancel(cancel)?;
 
         // ── Generic PBD interaction topology ────────────────────────────────
         // This graph is independent of the FMMM/Rust layout solver. It is used
-        // only while the user manipulates a component.
-        let mut pbd_distances: Vec<PbdDistanceConstraint> = Vec::new();
-        let mut pbd_bends: Vec<PbdBendConstraint> = Vec::new();
-        let mut pbd_component_distances = vec![Vec::new(); components.len()];
-        let mut pbd_component_bends = vec![Vec::new(); components.len()];
-        let mut pbd_seen = HashSet::<(usize, usize)>::new();
-
-        for node in 0..n {
-            check_cancel(cancel)?;
-            let ci = comp_ids[node];
-            let start = node_pts_start[node];
-            let count = node_pts_count[node];
-
-            for j in 0..count.saturating_sub(1) {
-                let a = start + j;
-                let b = start + j + 1;
-                let key = if a < b { (a, b) } else { (b, a) };
-                if pbd_seen.insert(key) {
-                    let index = pbd_distances.len();
-                    pbd_distances.push(PbdDistanceConstraint { a, b, rest: 0.0 });
-                    pbd_component_distances[ci].push(index);
+        // only while the user manipulates a component. Within-contig pairs are
+        // unique by construction; graph links are deduplicated against them and
+        // against each other, keeping the first occurrence.
+        let mut link_constraints: Vec<[u32; 3]> = Vec::new();
+        {
+            let mut seen = ahash::AHashSet::<u64>::new();
+            for edge in valid_edges() {
+                let a = edge_from_point(
+                    &node_pts_start,
+                    &node_pts_count,
+                    edge.from,
+                    edge.from_strand,
+                );
+                let b = edge_to_point(&node_pts_start, &node_pts_count, edge.to, edge.to_strand);
+                if a == b {
+                    continue;
                 }
+                let (lo, hi) = (a.min(b), a.max(b));
+                if hi == lo + 1 && phys_to_node[lo] == phys_to_node[hi] {
+                    continue;
+                }
+                if seen.insert(((lo as u64) << 32) | hi as u64) {
+                    link_constraints.push([comp_ids[edge.from], a as u32, b as u32]);
+                }
+            }
+        }
+        check_cancel(cancel)?;
+        let mut distance_offsets = vec![0usize; component_count + 1];
+        let mut bend_offsets = vec![0usize; component_count + 1];
+        for v in 0..n {
+            let ci = comp_ids[v] as usize;
+            distance_offsets[ci + 1] += node_pts_count[v] - 1;
+            bend_offsets[ci + 1] += node_pts_count[v].saturating_sub(2);
+        }
+        for constraint in &link_constraints {
+            distance_offsets[constraint[0] as usize + 1] += 1;
+        }
+        for ci in 0..component_count {
+            distance_offsets[ci + 1] += distance_offsets[ci];
+            bend_offsets[ci + 1] += bend_offsets[ci];
+        }
+        let distance_total = distance_offsets[component_count];
+        anyhow::ensure!(
+            distance_total < NO_INDEX as usize,
+            "Graph has too many layout constraints"
+        );
+        let mut pbd_distances = vec![[0u32; 2]; distance_total];
+        let mut pbd_bends = vec![[0u32; 2]; bend_offsets[component_count]];
+        let mut distance_cursor = distance_offsets[..component_count].to_vec();
+        let mut bend_cursor = bend_offsets[..component_count].to_vec();
+        for v in 0..n {
+            let ci = comp_ids[v] as usize;
+            let start = node_pts_start[v];
+            let count = node_pts_count[v];
+            for j in 0..count - 1 {
+                pbd_distances[distance_cursor[ci]] = [(start + j) as u32, (start + j + 1) as u32];
+                distance_cursor[ci] += 1;
             }
             for j in 0..count.saturating_sub(2) {
-                let index = pbd_bends.len();
-                pbd_bends.push(PbdBendConstraint {
-                    a: start + j,
-                    b: start + j + 2,
-                    rest: 0.0,
-                });
-                pbd_component_bends[ci].push(index);
+                pbd_bends[bend_cursor[ci]] = [(start + j) as u32, (start + j + 2) as u32];
+                bend_cursor[ci] += 1;
             }
         }
-
-        for edge in &graph.edges {
-            check_cancel(cancel)?;
-            if edge.from >= n || edge.to >= n {
-                continue;
-            }
-            let a = match edge.from_strand {
-                Strand::Forward => node_pts_start[edge.from] + node_pts_count[edge.from] - 1,
-                Strand::Reverse => node_pts_start[edge.from],
-            };
-            let b = match edge.to_strand {
-                Strand::Forward => node_pts_start[edge.to],
-                Strand::Reverse => node_pts_start[edge.to] + node_pts_count[edge.to] - 1,
-            };
-            if a == b {
-                continue;
-            }
-            let key = if a < b { (a, b) } else { (b, a) };
-            if pbd_seen.insert(key) {
-                let ci = comp_ids[edge.from];
-                let index = pbd_distances.len();
-                pbd_distances.push(PbdDistanceConstraint { a, b, rest: 0.0 });
-                pbd_component_distances[ci].push(index);
-            }
+        for [ci, a, b] in link_constraints {
+            let ci = ci as usize;
+            pbd_distances[distance_cursor[ci]] = [a, b];
+            distance_cursor[ci] += 1;
         }
+        drop(distance_cursor);
+        drop(bend_cursor);
+        let to_u32 = |offsets: Vec<usize>| offsets.into_iter().map(|o| o as u32).collect();
+        let pbd_distance_offsets: Vec<u32> = to_u32(distance_offsets);
+        let pbd_bend_offsets: Vec<u32> = to_u32(bend_offsets);
 
-        let pbd_particles: Vec<Vec<usize>> = components
-            .iter()
-            .map(|comp| {
-                comp.iter()
-                    .flat_map(|&node| {
-                        let start = node_pts_start[node];
-                        start..start + node_pts_count[node]
-                    })
-                    .collect()
-            })
-            .collect();
-
-        // Circular components get an ordered closed path for a weak area
-        // preservation constraint. Branched cyclic components deliberately do
-        // not: their topology is handled by generic graph constraints instead.
-        let mut pbd_ring_paths = vec![Vec::new(); components.len()];
-        for (ci, comp) in components.iter().enumerate() {
-            check_cancel(cancel)?;
-            if !circular[ci] || comp.is_empty() {
-                continue;
-            }
-            let mut entry = comp[0] * 2;
-            let path = &mut pbd_ring_paths[ci];
-            for _ in 0..comp.len() {
-                let node = entry / 2;
-                let start = node_pts_start[node];
-                let count = node_pts_count[node];
-                if entry % 2 == 0 {
-                    path.extend(start..start + count);
-                } else {
-                    path.extend((start..start + count).rev());
-                }
-                entry = ends[entry ^ 1][0];
-            }
+        // Particle adjacency through distance constraints, in constraint order.
+        let mut pbd_adjacency_offsets = vec![0u32; total_pts + 1];
+        for &[a, b] in &pbd_distances {
+            pbd_adjacency_offsets[a as usize + 1] += 1;
+            pbd_adjacency_offsets[b as usize + 1] += 1;
         }
+        for pi in 0..total_pts {
+            pbd_adjacency_offsets[pi + 1] += pbd_adjacency_offsets[pi];
+        }
+        let mut cursor = pbd_adjacency_offsets[..total_pts].to_vec();
+        let mut pbd_adjacency = vec![[0u32; 2]; pbd_adjacency_offsets[total_pts] as usize];
+        for (index, &[a, b]) in pbd_distances.iter().enumerate() {
+            pbd_adjacency[cursor[a as usize] as usize] = [b, index as u32];
+            cursor[a as usize] += 1;
+            pbd_adjacency[cursor[b as usize] as usize] = [a, index as u32];
+            cursor[b as usize] += 1;
+        }
+        drop(cursor);
+        check_cancel(cancel)?;
 
-        let active_points: Vec<_> = (0..total_pts)
-            .filter(|&pi| !fixed[comp_ids[phys_to_node[pi] as usize]])
-            .collect();
+        let active_count = (0..component_count)
+            .filter(|&ci| !fixed[ci])
+            .flat_map(|ci| components.row(ci))
+            .map(|&v| node_pts_count[v as usize])
+            .sum();
 
-        // ── Build spring list (SoA for cache efficiency) ──────────────────────
-        let mut springs_a: Vec<u32> = Vec::new();
-        let mut springs_b: Vec<u32> = Vec::new();
-        let mut springs_desired: Vec<f32> = Vec::new();
-        let mut springs_stiff: Vec<f32> = Vec::new();
-
-        let mut push_spring = |a: usize, b: usize, desired: f32, stiff: f32| {
-            springs_a.push(a as u32);
-            springs_b.push(b as u32);
-            springs_desired.push(desired);
-            springs_stiff.push(stiff);
+        let mut report = ReuseReport {
+            reused_components: reused.iter().filter(|&&flag| flag).count(),
+            components: component_count,
+            node_reused: Vec::new(),
         };
-
-        for ni in 0..n {
-            check_cancel(cancel)?;
-            if fixed[comp_ids[ni]] {
-                continue;
-            }
-            let vl = graph.nodes[ni].visual_len;
-            let npts = node_pts_count[ni];
-            let seg_len = if npts > 1 { vl / (npts - 1) as f32 } else { vl };
-            let ps = node_pts_start[ni];
-            for j in 0..npts.saturating_sub(1) {
-                push_spring(ps + j, ps + j + 1, seg_len, SPRING_INTERNAL);
-            }
-            for j in 0..npts.saturating_sub(2) {
-                push_spring(ps + j, ps + j + 2, seg_len * 2.0, SPRING_BEND);
-            }
+        if report.reused_any() {
+            report.node_reused = comp_ids.iter().map(|&ci| is_reused(ci as usize)).collect();
         }
 
-        for edge in &graph.edges {
-            check_cancel(cancel)?;
-            let u = edge.from;
-            let v = edge.to;
-            if u >= n || v >= n || fixed[comp_ids[u]] {
-                continue;
-            }
-            let pu = match edge.from_strand {
-                Strand::Forward => node_pts_start[u] + node_pts_count[u] - 1,
-                Strand::Reverse => node_pts_start[u],
-            };
-            let pv = match edge.to_strand {
-                Strand::Forward => node_pts_start[v],
-                Strand::Reverse => node_pts_start[v] + node_pts_count[v] - 1,
-            };
-            let desired = match edge.kind {
-                EdgeKind::Jump {
-                    distance: Some(distance),
-                    ..
-                } if distance > 0 => graph_edge_desired + distance as f32 * 0.1,
-                _ => graph_edge_desired,
-            };
-            push_spring(pu, pv, desired, SPRING_LINK);
-
-            if linear[comp_ids[u]] && u != v {
-                let u_start = node_pts_start[u];
-                let v_start = node_pts_start[v];
-                let u_inner = if pu == u_start { pu + 1 } else { pu - 1 };
-                let v_inner = if pv == v_start { pv + 1 } else { pv - 1 };
-                let u_step = graph.nodes[u].visual_len / (node_pts_count[u] - 1) as f32;
-                let v_step = graph.nodes[v].visual_len / (node_pts_count[v] - 1) as f32;
-                push_spring(
-                    u_inner,
-                    v_inner,
-                    u_step + desired + v_step,
-                    SPRING_LINEAR_BEND,
-                );
-            }
-        }
-
-        let component_count = components.len();
-        let disp = vec![[0.0_f32; 2]; total_pts];
-        let prev_drag_force = vec![[0.0_f32; 2]; total_pts];
-
-        let mut layout = Self {
-            positions,
-            node_pts_start,
-            node_pts_count,
-            springs_a,
-            springs_b,
-            springs_desired,
-            springs_stiff,
+        let topo = Topology {
+            physics_spacing,
             phys_to_node,
             phys_chain_idx,
             comp_ids,
@@ -1222,23 +1549,24 @@ impl Layout {
             circular,
             linear,
             fixed,
+            active_count,
             pbd_distances,
+            pbd_distance_offsets,
             pbd_bends,
-            pbd_component_distances,
-            pbd_component_bends,
-            pbd_particles,
-            pbd_adjacency: vec![Vec::new(); total_pts],
-            pbd_ring_paths,
-            pbd_ring_area: vec![0.0; component_count],
-            drag_anchor: None,
-            drag_lra: vec![f32::INFINITY; total_pts],
-            physics_spacing,
-            active_points,
-            grid: GridIndex::default(),
+            pbd_bend_offsets,
+            pbd_adjacency_offsets,
+            pbd_adjacency,
+            ring_paths,
+            springs: OnceLock::new(),
+        };
+        let mut layout = Self {
+            positions,
+            node_pts_start: Arc::from(node_pts_start),
+            node_pts_count: Arc::from(node_pts_count),
+            topo: Arc::new(topo),
+            rest: Arc::new(PbdRest::default()),
+            scratch: Scratch::default(),
             user_positioned: false,
-            drag_component: None,
-            disp,
-            prev_drag_force,
             revision: 0,
             iteration: 0,
             converged: false,
@@ -1247,45 +1575,63 @@ impl Layout {
         if let Some(positions) = saved_positions {
             layout.restore_positions(positions)?;
             check_cancel(cancel)?;
-            return Ok(layout);
+            return Ok((layout, report));
         }
         layout.converged = match backend {
             #[cfg(feature = "ogdf")]
-            LayoutBackend::Bandage => layout.seed_with_bandage(graph),
-            LayoutBackend::Rust => layout.seed_with_rust(graph, cancel)?,
+            LayoutBackend::Bandage => layout.seed_with_bandage(graph, &reused),
+            LayoutBackend::Rust => layout.seed_with_rust(graph, cancel, &reused)?,
             #[cfg(feature = "gpu")]
-            LayoutBackend::Gpu => layout.seed_with_gpu(graph, cancel)?,
+            LayoutBackend::Gpu => layout.seed_with_gpu(graph, cancel, &reused)?,
         };
         check_cancel(cancel)?;
-        layout.orient_tall_components();
+        layout.orient_tall_components(&reused);
         layout.pack_components_cancellable(cancel)?;
         layout.refresh_pbd_rest_geometry();
         check_cancel(cancel)?;
-        Ok(layout)
+        Ok((layout, report))
     }
 
-    /// Use Bandage's bundled OGDF FMMM implementation on connected, non-ring
-    /// polylines. Isolated contigs and explicit circles need no force solve.
-    #[cfg(feature = "ogdf")]
-    fn seed_with_bandage(&mut self, graph: &ViewGraph) -> bool {
-        if self.active_points.is_empty() {
-            return true;
+    /// Components left out of the generic solver: linear and fixed ones are
+    /// seeded directly, reused ones keep their cached geometry.
+    fn solver_skips(&self, ci: usize, reused: &[bool]) -> bool {
+        self.topo.fixed[ci] || self.topo.linear[ci] || reused.get(ci).copied().unwrap_or(false)
+    }
+
+    /// Reduced chain representation passed to the initial-layout solvers:
+    /// sampled physics points, their spans, and graph-link springs between
+    /// sampled endpoints. Returns `None` when nothing needs solving.
+    #[allow(clippy::type_complexity)]
+    fn solver_samples(
+        &self,
+        graph: &ViewGraph,
+        cancel: &AtomicBool,
+        reused: &[bool],
+    ) -> anyhow::Result<Option<(Vec<usize>, Vec<Range<usize>>, Vec<u32>, Vec<u32>, Vec<f32>)>> {
+        let topo = &*self.topo;
+        let active: usize = (0..topo.component_count())
+            .filter(|&ci| !topo.fixed[ci] && !reused.get(ci).copied().unwrap_or(false))
+            .flat_map(|ci| topo.component_nodes(ci))
+            .map(|&v| self.node_pts_count[v as usize])
+            .sum();
+        if active == 0 {
+            return Ok(None);
         }
         // Solve a reduced chain representation on large assemblies. Endpoints
         // and lengths are retained; render/interaction points are interpolated.
-        let max_samples = if self.active_points.len() > 100_000 {
-            2
-        } else {
-            MAX_PTS
-        };
-        let mut indices = vec![u32::MAX; self.positions.len()];
+        let max_samples = if active > 100_000 { 2 } else { MAX_PTS };
+        let mut indices = vec![NO_INDEX; self.positions.len()];
         let mut samples = Vec::new();
         let mut ranges = Vec::new();
         let mut from = Vec::new();
         let mut to = Vec::new();
         let mut lengths = Vec::new();
+
         for v in 0..self.num_nodes() {
-            if self.fixed[self.comp_ids[v]] || self.linear[self.comp_ids[v]] {
+            if v & 1023 == 0 {
+                check_cancel(cancel)?;
+            }
+            if self.solver_skips(topo.node_component(v), reused) {
                 continue;
             }
             let count = self.node_pts_count[v];
@@ -1308,22 +1654,82 @@ impl Layout {
             }
             ranges.push(start..samples.len());
         }
-        for i in 0..self.springs_a.len() {
-            if self.springs_stiff[i] != SPRING_LINK {
+
+        // Graph-link springs, in edge order (identical to the former stored
+        // spring list filtered to SPRING_LINK).
+        let n = self.num_nodes();
+        let graph_edge_desired = topo.physics_spacing * GRAPH_EDGE_RATIO;
+        for edge in &graph.edges {
+            let (u, v) = (edge.from, edge.to);
+            if u >= n || v >= n || topo.node_fixed(u) {
                 continue;
             }
-            let a = indices[self.springs_a[i] as usize];
-            let b = indices[self.springs_b[i] as usize];
-            if a == u32::MAX || b == u32::MAX {
+            let a_pi = edge_from_point(
+                &self.node_pts_start,
+                &self.node_pts_count,
+                u,
+                edge.from_strand,
+            );
+            let b_pi = edge_to_point(
+                &self.node_pts_start,
+                &self.node_pts_count,
+                v,
+                edge.to_strand,
+            );
+            let a = indices[a_pi];
+            let b = indices[b_pi];
+            if a == NO_INDEX || b == NO_INDEX {
+                // Linear, fixed and reused components are deliberately omitted
+                // from the generic solver. Their graph-link endpoints therefore
+                // have no sampled index here.
+                if self.solver_skips(topo.point_component(a_pi), reused)
+                    || self.solver_skips(topo.point_component(b_pi), reused)
+                {
+                    continue;
+                }
+                log::warn!("Layout skipped an unresolved sampled spring endpoint");
                 continue;
             }
             from.push(a);
             to.push(b);
-            lengths.push(self.springs_desired[i]);
+            lengths.push(link_desired(edge.kind, graph_edge_desired));
         }
         if samples.is_empty() {
-            return true;
+            return Ok(None);
         }
+        Ok(Some((samples, ranges, from, to, lengths)))
+    }
+
+    /// Interpolate solver output back onto every physics point.
+    fn apply_samples(&mut self, samples: &[usize], ranges: Vec<Range<usize>>, output: &[Pos2]) {
+        for range in ranges {
+            if range.len() == 1 {
+                self.positions[samples[range.start]] = output[range.start];
+                continue;
+            }
+            for i in range.start..range.end - 1 {
+                let a = samples[i];
+                let b = samples[i + 1];
+                for pi in a..=b {
+                    let t = (pi - a) as f32 / (b - a) as f32;
+                    self.positions[pi] = [
+                        output[i][0] * (1.0 - t) + output[i + 1][0] * t,
+                        output[i][1] * (1.0 - t) + output[i + 1][1] * t,
+                    ];
+                }
+            }
+        }
+    }
+
+    /// Use Bandage's bundled OGDF FMMM implementation on connected, non-ring
+    /// polylines. Isolated contigs and explicit circles need no force solve.
+    #[cfg(feature = "ogdf")]
+    fn seed_with_bandage(&mut self, graph: &ViewGraph, reused: &[bool]) -> bool {
+        let Ok(Some((samples, ranges, from, to, lengths))) =
+            self.solver_samples(graph, &AtomicBool::new(false), reused)
+        else {
+            return true;
+        };
         let mut output = vec![[0.0_f32; 2]; samples.len()];
         // SAFETY: buffers have the declared lengths, endpoint indices refer to
         // output, and the C++ boundary catches exceptions and retains no pointers.
@@ -1341,32 +1747,30 @@ impl Layout {
             log::warn!("Bandage FMMM initialization failed ({status}); using fallback placement");
             return false;
         }
-        for range in ranges {
-            for i in range.start..range.end - 1 {
-                let a = samples[i];
-                let b = samples[i + 1];
-                for pi in a..=b {
-                    let t = (pi - a) as f32 / (b - a) as f32;
-                    self.positions[pi] = [
-                        output[i][0] * (1.0 - t) + output[i + 1][0] * t,
-                        output[i][1] * (1.0 - t) + output[i + 1][1] * t,
-                    ];
-                }
-            }
-        }
+        self.apply_samples(&samples, ranges, &output);
         true
     }
 
     /// Use Graphite's Rust multilevel Barnes-Hut backend on the same reduced
     /// representation passed to Bandage/OGDF.
-    fn seed_with_rust(&mut self, graph: &ViewGraph, cancel: &AtomicBool) -> anyhow::Result<bool> {
-        self.seed_with_rust_inner(graph, cancel, None)
+    fn seed_with_rust(
+        &mut self,
+        graph: &ViewGraph,
+        cancel: &AtomicBool,
+        reused: &[bool],
+    ) -> anyhow::Result<bool> {
+        self.seed_with_rust_inner(graph, cancel, None, reused)
     }
 
     #[cfg(feature = "gpu")]
-    fn seed_with_gpu(&mut self, graph: &ViewGraph, cancel: &AtomicBool) -> anyhow::Result<bool> {
+    fn seed_with_gpu(
+        &mut self,
+        graph: &ViewGraph,
+        cancel: &AtomicBool,
+        reused: &[bool],
+    ) -> anyhow::Result<bool> {
         let gpu = crate::gpu_layout::GpuRepulsion::new()?;
-        self.seed_with_rust_inner(graph, cancel, Some(&gpu))
+        self.seed_with_rust_inner(graph, cancel, Some(&gpu), reused)
     }
 
     fn seed_with_rust_inner(
@@ -1374,82 +1778,14 @@ impl Layout {
         graph: &ViewGraph,
         cancel: &AtomicBool,
         gpu: Option<&crate::gpu_layout::GpuRepulsion>,
+        reused: &[bool],
     ) -> anyhow::Result<bool> {
         check_cancel(cancel)?;
-        if self.active_points.is_empty() {
+        let Some((samples, ranges, from, to, lengths)) =
+            self.solver_samples(graph, cancel, reused)?
+        else {
             return Ok(true);
-        }
-
-        let max_samples = if self.active_points.len() > 100_000 {
-            2
-        } else {
-            MAX_PTS
         };
-        let mut indices = vec![u32::MAX; self.positions.len()];
-        let mut samples = Vec::new();
-        let mut ranges = Vec::new();
-        let mut from = Vec::new();
-        let mut to = Vec::new();
-        let mut lengths = Vec::new();
-
-        for v in 0..self.num_nodes() {
-            check_cancel(cancel)?;
-            if self.fixed[self.comp_ids[v]] || self.linear[self.comp_ids[v]] {
-                continue;
-            }
-            let count = self.node_pts_count[v];
-            let sample_count = count.min(max_samples);
-            let start = samples.len();
-            for j in 0..sample_count {
-                let chain_index = j * (count - 1) / (sample_count - 1);
-                let pi = self.node_pts_start[v] + chain_index;
-                let index = samples.len();
-                indices[pi] = index as u32;
-                if j > 0 {
-                    let previous = samples[index - 1];
-                    from.push((index - 1) as u32);
-                    to.push(index as u32);
-                    lengths.push(
-                        graph.nodes[v].visual_len * (pi - previous) as f32 / (count - 1) as f32,
-                    );
-                }
-                samples.push(pi);
-            }
-            ranges.push(start..samples.len());
-        }
-
-        for i in 0..self.springs_a.len() {
-            if self.springs_stiff[i] != SPRING_LINK {
-                continue;
-            }
-            let a_pi = self.springs_a[i] as usize;
-            let b_pi = self.springs_b[i] as usize;
-            let a = indices[a_pi];
-            let b = indices[b_pi];
-            if a == u32::MAX || b == u32::MAX {
-                // Linear and fixed components are deliberately omitted from
-                // the generic solver. Their graph-link endpoints therefore
-                // have no sampled index here.
-                let a_component = self.comp_ids[self.phys_to_node[a_pi] as usize];
-                let b_component = self.comp_ids[self.phys_to_node[b_pi] as usize];
-                if self.linear[a_component]
-                    || self.fixed[a_component]
-                    || self.linear[b_component]
-                    || self.fixed[b_component]
-                {
-                    continue;
-                }
-                log::warn!("Rust layout skipped an unresolved sampled spring endpoint");
-                continue;
-            }
-            from.push(a);
-            to.push(b);
-            lengths.push(self.springs_desired[i]);
-        }
-
-        if samples.is_empty() {
-            return Ok(true);
-        }
         let initial: Vec<Pos2> = samples.iter().map(|&pi| self.positions[pi]).collect();
         let mut output = vec![[0.0_f32; 2]; samples.len()];
         if let Err(error) = rust_layout::initial_layout_cancellable_with_gpu(
@@ -1469,55 +1805,71 @@ impl Layout {
             log::warn!("Rust initial layout failed ({error}); using fallback placement");
             return Ok(false);
         }
-
-        for range in ranges {
-            if range.len() == 1 {
-                self.positions[samples[range.start]] = output[range.start];
-                continue;
-            }
-            for i in range.start..range.end - 1 {
-                let a = samples[i];
-                let b = samples[i + 1];
-                for pi in a..=b {
-                    let t = (pi - a) as f32 / (b - a) as f32;
-                    self.positions[pi] = [
-                        output[i][0] * (1.0 - t) + output[i + 1][0] * t,
-                        output[i][1] * (1.0 - t) + output[i + 1][1] * t,
-                    ];
-                }
-            }
-        }
+        drop((initial, from, to, lengths));
+        self.apply_samples(&samples, ranges, &output);
         check_cancel(cancel)?;
         Ok(true)
     }
 
+    /// Positions of every particle of component `ci`, for the given closure.
+    #[inline]
+    fn for_component_points(
+        topo: &Topology,
+        starts: &[usize],
+        counts: &[usize],
+        ci: usize,
+        mut f: impl FnMut(usize),
+    ) {
+        for &v in topo.component_nodes(ci) {
+            let start = starts[v as usize];
+            for pi in start..start + counts[v as usize] {
+                f(pi);
+            }
+        }
+    }
+
     /// Rotate tall solved components by 90 degrees before packing. Bandage
     /// performs a more expensive angle sweep for the same purpose; this cheap
-    /// pass keeps elongated components horizontal in the overview.
-    fn orient_tall_components(&mut self) {
-        for ci in 0..self.components.len() {
+    /// pass keeps elongated components horizontal in the overview. Reused
+    /// components keep the orientation the user already saw.
+    fn orient_tall_components(&mut self, reused: &[bool]) {
+        let topo = Arc::clone(&self.topo);
+        for ci in 0..topo.component_count() {
+            if reused.get(ci).copied().unwrap_or(false) {
+                continue;
+            }
             let mut lo = [f32::INFINITY; 2];
             let mut hi = [f32::NEG_INFINITY; 2];
-            for &v in &self.components[ci] {
-                for p in self.pts(v) {
+            let positions = &self.positions;
+            Self::for_component_points(
+                &topo,
+                &self.node_pts_start,
+                &self.node_pts_count,
+                ci,
+                |pi| {
+                    let p = positions[pi];
                     lo[0] = lo[0].min(p[0]);
                     lo[1] = lo[1].min(p[1]);
                     hi[0] = hi[0].max(p[0]);
                     hi[1] = hi[1].max(p[1]);
-                }
-            }
+                },
+            );
             if hi[1] - lo[1] <= hi[0] - lo[0] {
                 continue;
             }
-            for &v in &self.components[ci] {
-                let start = self.node_pts_start[v];
-                let count = self.node_pts_count[v];
-                for p in &mut self.positions[start..start + count] {
+            let positions = &mut self.positions;
+            Self::for_component_points(
+                &topo,
+                &self.node_pts_start,
+                &self.node_pts_count,
+                ci,
+                |pi| {
+                    let p = &mut positions[pi];
                     let old_x = p[0];
                     p[0] = -p[1];
                     p[1] = old_x;
-                }
-            }
+                },
+            );
         }
     }
 
@@ -1539,40 +1891,46 @@ impl Layout {
 
     fn pack_components_cancellable(&mut self, cancel: &AtomicBool) -> anyhow::Result<()> {
         check_cancel(cancel)?;
-        if self.components.is_empty() {
+        let topo = Arc::clone(&self.topo);
+        let component_count = topo.component_count();
+        if component_count == 0 {
             return Ok(());
         }
 
-        let cell_size = (self.physics_spacing * PACK_CELL_SCALE).max(1.0);
+        let cell_size = (topo.physics_spacing * PACK_CELL_SCALE).max(1.0);
 
-        let bounds: Vec<(Pos2, Pos2)> = self
-            .components
-            .iter()
-            .map(|comp| -> anyhow::Result<_> {
+        let mut bounds: Vec<(Pos2, Pos2)> = Vec::with_capacity(component_count);
+        for ci in 0..component_count {
+            if ci & 1023 == 0 {
                 check_cancel(cancel)?;
-                let mut lo = [f32::INFINITY; 2];
-                let mut hi = [f32::NEG_INFINITY; 2];
-                for &v in comp {
-                    check_cancel(cancel)?;
-                    for p in self.pts(v) {
-                        lo[0] = lo[0].min(p[0]);
-                        lo[1] = lo[1].min(p[1]);
-                        hi[0] = hi[0].max(p[0]);
-                        hi[1] = hi[1].max(p[1]);
-                    }
-                }
-                Ok((lo, hi))
-            })
-            .collect::<anyhow::Result<_>>()?;
+            }
+            let mut lo = [f32::INFINITY; 2];
+            let mut hi = [f32::NEG_INFINITY; 2];
+            let positions = &self.positions;
+            Self::for_component_points(
+                &topo,
+                &self.node_pts_start,
+                &self.node_pts_count,
+                ci,
+                |pi| {
+                    let p = positions[pi];
+                    lo[0] = lo[0].min(p[0]);
+                    lo[1] = lo[1].min(p[1]);
+                    hi[0] = hi[0].max(p[0]);
+                    hi[1] = hi[1].max(p[1]);
+                },
+            );
+            bounds.push((lo, hi));
+        }
 
-        let mut footprints = Vec::with_capacity(self.components.len());
+        let mut footprints = Vec::with_capacity(component_count);
         for (ci, &(lo, hi)) in bounds.iter().enumerate() {
             check_cancel(cancel)?;
             let raw_width = (((hi[0] - lo[0]) / cell_size).ceil() as usize + 1).max(1);
             let mut bottom = vec![i32::MAX; raw_width];
             let mut top = vec![i32::MIN; raw_width];
 
-            if self.circular[ci] {
+            if topo.circular[ci] {
                 // Build the filled ellipse directly as a pair of column
                 // profiles. This is O(diameter), instead of inserting every
                 // interior cell into a HashSet (O(area)).
@@ -1599,14 +1957,16 @@ impl Layout {
                 // Rasterize straight into the per-column profiles. No per-cell
                 // HashSet is needed because the skyline packer only consumes
                 // the lower and upper envelope of each footprint.
-                for &constraint_index in &self.pbd_component_distances[ci] {
-                    check_cancel(cancel)?;
-                    let constraint = self.pbd_distances[constraint_index];
+                for index in topo.distance_range(ci) {
+                    if index & 1023 == 0 {
+                        check_cancel(cancel)?;
+                    }
+                    let [a, b] = topo.pbd_distances[index];
                     rasterize_pack_segment_profile(
                         &mut bottom,
                         &mut top,
-                        self.positions[constraint.a],
-                        self.positions[constraint.b],
+                        self.positions[a as usize],
+                        self.positions[b as usize],
                         lo,
                         cell_size,
                     );
@@ -1614,38 +1974,39 @@ impl Layout {
 
                 // Defensive fallback for degenerate components.
                 if !bottom.iter().zip(&top).any(|(&a, &b)| a <= b) {
-                    for &node in &self.components[ci] {
-                        for &p in self.pts(node) {
+                    let positions = &self.positions;
+                    Self::for_component_points(
+                        &topo,
+                        &self.node_pts_start,
+                        &self.node_pts_count,
+                        ci,
+                        |pi| {
+                            let p = positions[pi];
                             update_pack_profile(
                                 &mut bottom,
                                 &mut top,
                                 ((p[0] - lo[0]) / cell_size).floor() as i32,
                                 ((p[1] - lo[1]) / cell_size).floor() as i32,
                             );
-                        }
-                    }
+                        },
+                    );
                 }
             }
 
             footprints.push(finish_pack_profile(bottom, top));
         }
 
-        // Fast shape-aware skyline packing. The previous implementation first
-        // shelf-packed all components and then repeatedly walked each footprint
-        // upward one grid row at a time while doing HashSet collision checks.
-        // On assemblies with thousands of components that made initialization
-        // effectively O(component_count * drawing_height * footprint_size).
-        //
-        // A skyline stores only the highest occupied cell in each output
-        // column. Together with each shape's bottom/top profiles, the lowest
-        // non-overlapping y for a candidate x is computed directly in O(width).
-        // This keeps the useful circle-corner compaction without a height-sized
-        // inner loop.
+        // Fast shape-aware skyline packing. A skyline stores only the highest
+        // occupied cell in each output column. Together with each shape's
+        // bottom/top profiles, the lowest non-overlapping y for a candidate x
+        // is computed directly in O(width).
         let placements = pack_profiles(&footprints, cancel).map_err(anyhow::Error::msg)?;
 
         // Convert cell placements back to world-space translations.
-        for ci in 0..self.components.len() {
-            check_cancel(cancel)?;
+        for ci in 0..component_count {
+            if ci & 1023 == 0 {
+                check_cancel(cancel)?;
+            }
             let (lo, _) = bounds[ci];
             let shape = &footprints[ci];
             let (px, py) = placements[ci];
@@ -1654,14 +2015,17 @@ impl Layout {
                 (py + shape.anchor_y) as f32 * cell_size,
             ];
             let delta = [new_lo[0] - lo[0], new_lo[1] - lo[1]];
-            for &v in &self.components[ci] {
-                let start = self.node_pts_start[v];
-                let count = self.node_pts_count[v];
-                for p in &mut self.positions[start..start + count] {
-                    p[0] += delta[0];
-                    p[1] += delta[1];
-                }
-            }
+            let positions = &mut self.positions;
+            Self::for_component_points(
+                &topo,
+                &self.node_pts_start,
+                &self.node_pts_count,
+                ci,
+                |pi| {
+                    positions[pi][0] += delta[0];
+                    positions[pi][1] += delta[1];
+                },
+            );
         }
         Ok(())
     }
@@ -1680,11 +2044,11 @@ impl Layout {
         self.positions.copy_from_slice(positions);
         self.refresh_pbd_rest_geometry();
         self.user_positioned = true;
-        self.drag_component = None;
-        self.drag_anchor = None;
-        self.drag_lra.fill(f32::INFINITY);
-        self.disp.fill([0.0; 2]);
-        self.prev_drag_force.fill([0.0; 2]);
+        self.scratch.drag_component = None;
+        self.scratch.drag_anchor = None;
+        self.scratch.drag_lra.fill(f32::INFINITY);
+        self.scratch.disp.fill([0.0; 2]);
+        self.scratch.prev_drag_force.fill([0.0; 2]);
         self.iteration = 0;
         self.converged = true;
         self.revision = self.revision.wrapping_add(1);
@@ -1696,28 +2060,19 @@ impl Layout {
     /// packing so the first grab never snaps to a different spring geometry.
     fn refresh_pbd_rest_geometry(&mut self) {
         let positions = &self.positions;
-        for constraint in &mut self.pbd_distances {
-            let a = positions[constraint.a];
-            let b = positions[constraint.b];
-            constraint.rest = (b[0] - a[0]).hypot(b[1] - a[1]).max(0.001);
-        }
-        for constraint in &mut self.pbd_bends {
-            let a = positions[constraint.a];
-            let b = positions[constraint.b];
-            constraint.rest = (b[0] - a[0]).hypot(b[1] - a[1]).max(0.001);
-        }
-
-        for neighbours in &mut self.pbd_adjacency {
-            neighbours.clear();
-        }
-        for constraint in &self.pbd_distances {
-            self.pbd_adjacency[constraint.a].push((constraint.b, constraint.rest));
-            self.pbd_adjacency[constraint.b].push((constraint.a, constraint.rest));
-        }
-
-        for ci in 0..self.pbd_ring_paths.len() {
-            self.pbd_ring_area[ci] = polygon_signed_area(&self.positions, &self.pbd_ring_paths[ci]);
-        }
+        let topo = &*self.topo;
+        let length = |&[a, b]: &[u32; 2]| {
+            let a = positions[a as usize];
+            let b = positions[b as usize];
+            (b[0] - a[0]).hypot(b[1] - a[1]).max(0.001)
+        };
+        self.rest = Arc::new(PbdRest {
+            distances: topo.pbd_distances.iter().map(length).collect(),
+            bends: topo.pbd_bends.iter().map(length).collect(),
+            ring_area: (0..topo.component_count())
+                .map(|ci| polygon_signed_area(positions, topo.ring_paths.row(ci)))
+                .collect(),
+        });
     }
 
     /// Start or retarget a PBD grab and compute Long Range Attachment limits.
@@ -1727,16 +2082,22 @@ impl Layout {
         if pi >= self.positions.len() {
             return None;
         }
-        let node = self.phys_to_node[pi] as usize;
-        let ci = self.comp_ids[node];
-        if self.drag_anchor == Some(pi) && self.drag_component == Some(ci) {
+        let topo = &*self.topo;
+        let ci = topo.point_component(pi);
+        let scratch = &mut self.scratch;
+        if scratch.drag_anchor == Some(pi) && scratch.drag_component == Some(ci) {
             return Some(ci);
         }
 
-        self.drag_component = Some(ci);
-        self.drag_anchor = Some(pi);
-        self.drag_lra.fill(f32::INFINITY);
-        self.drag_lra[pi] = 0.0;
+        scratch.drag_component = Some(ci);
+        scratch.drag_anchor = Some(pi);
+        let lra = &mut scratch.drag_lra;
+        if lra.len() == self.positions.len() {
+            lra.fill(f32::INFINITY);
+        } else {
+            *lra = vec![f32::INFINITY; self.positions.len()];
+        }
+        lra[pi] = 0.0;
 
         let mut heap = BinaryHeap::new();
         heap.push(HeapState {
@@ -1745,17 +2106,17 @@ impl Layout {
         });
 
         while let Some(HeapState { cost, node }) = heap.pop() {
-            if cost > self.drag_lra[node] {
+            if cost > lra[node] {
                 continue;
             }
-            for &(next, weight) in &self.pbd_adjacency[node] {
-                let next_node = self.phys_to_node[next] as usize;
-                if self.comp_ids[next_node] != ci {
+            for &[next, constraint] in topo.adjacency(node) {
+                let next = next as usize;
+                if topo.point_component(next) != ci {
                     continue;
                 }
-                let next_cost = cost + weight;
-                if next_cost < self.drag_lra[next] {
-                    self.drag_lra[next] = next_cost;
+                let next_cost = cost + self.rest.distances[constraint as usize];
+                if next_cost < lra[next] {
+                    lra[next] = next_cost;
                     heap.push(HeapState {
                         cost: next_cost,
                         node: next,
@@ -1769,22 +2130,30 @@ impl Layout {
 
     fn project_lra(&mut self, ci: usize, pinned: usize) {
         let anchor = self.positions[pinned];
-        for &pi in &self.pbd_particles[ci] {
-            if pi == pinned {
-                continue;
-            }
-            let max_distance = self.drag_lra[pi];
-            if !max_distance.is_finite() {
-                continue;
-            }
-            let dx = self.positions[pi][0] - anchor[0];
-            let dy = self.positions[pi][1] - anchor[1];
-            let distance = dx.hypot(dy);
-            if distance > max_distance && distance > 0.001 {
-                let scale = max_distance / distance;
-                self.positions[pi] = [anchor[0] + dx * scale, anchor[1] + dy * scale];
-            }
-        }
+        let positions = &mut self.positions;
+        let lra = &self.scratch.drag_lra;
+        Self::for_component_points(
+            &self.topo,
+            &self.node_pts_start,
+            &self.node_pts_count,
+            ci,
+            |pi| {
+                if pi == pinned {
+                    return;
+                }
+                let max_distance = lra[pi];
+                if !max_distance.is_finite() {
+                    return;
+                }
+                let dx = positions[pi][0] - anchor[0];
+                let dy = positions[pi][1] - anchor[1];
+                let distance = dx.hypot(dy);
+                if distance > max_distance && distance > 0.001 {
+                    let scale = max_distance / distance;
+                    positions[pi] = [anchor[0] + dx * scale, anchor[1] + dy * scale];
+                }
+            },
+        );
     }
 
     /// Generic Position-Based Dynamics manipulation for every component type.
@@ -1799,6 +2168,11 @@ impl Layout {
         };
 
         self.user_positioned = true;
+        let topo = Arc::clone(&self.topo);
+        let rest = Arc::clone(&self.rest);
+        let distances = topo.distance_range(ci);
+        let bends = topo.bend_range(ci);
+        let ring = topo.ring_paths.row(ci);
 
         for _ in 0..PBD_ITERATIONS {
             self.positions[pi] = pos;
@@ -1807,32 +2181,46 @@ impl Layout {
             // immediately instead of waiting for local corrections to travel.
             self.project_lra(ci, pi);
 
-            for &index in &self.pbd_component_distances[ci] {
-                let c = self.pbd_distances[index];
-                satisfy_distance_constraint(&mut self.positions, c.a, c.b, c.rest, pi, 1.0);
-            }
-            for &index in self.pbd_component_distances[ci].iter().rev() {
-                let c = self.pbd_distances[index];
-                satisfy_distance_constraint(&mut self.positions, c.a, c.b, c.rest, pi, 1.0);
-            }
-
-            for &index in &self.pbd_component_bends[ci] {
-                let c = self.pbd_bends[index];
+            for index in distances.clone() {
+                let [a, b] = topo.pbd_distances[index];
                 satisfy_distance_constraint(
                     &mut self.positions,
-                    c.a,
-                    c.b,
-                    c.rest,
+                    a as usize,
+                    b as usize,
+                    rest.distances[index],
+                    pi,
+                    1.0,
+                );
+            }
+            for index in distances.clone().rev() {
+                let [a, b] = topo.pbd_distances[index];
+                satisfy_distance_constraint(
+                    &mut self.positions,
+                    a as usize,
+                    b as usize,
+                    rest.distances[index],
+                    pi,
+                    1.0,
+                );
+            }
+
+            for index in bends.clone() {
+                let [a, b] = topo.pbd_bends[index];
+                satisfy_distance_constraint(
+                    &mut self.positions,
+                    a as usize,
+                    b as usize,
+                    rest.bends[index],
                     pi,
                     PBD_BEND_STIFFNESS,
                 );
             }
 
-            if !self.pbd_ring_paths[ci].is_empty() {
+            if !ring.is_empty() {
                 preserve_ring_area(
                     &mut self.positions,
-                    &self.pbd_ring_paths[ci],
-                    self.pbd_ring_area[ci],
+                    ring,
+                    rest.ring_area[ci],
                     pi,
                     PBD_RING_AREA_STIFFNESS,
                 );
@@ -1863,23 +2251,27 @@ impl Layout {
             return;
         }
         self.user_positioned = true;
-        let v = self.phys_to_node[pi] as usize;
-        let ci = self.comp_ids[v];
-        self.drag_component = Some(ci);
+        let topo = Arc::clone(&self.topo);
+        let v = topo.phys_to_node[pi] as usize;
+        let ci = topo.node_component(v);
+        self.scratch.drag_component = Some(ci);
         let delta = [
             pos[0] - self.positions[pi][0],
             pos[1] - self.positions[pi][1],
         ];
-        if self.circular[ci] {
+        if topo.circular[ci] {
             // Keep explicit circular assemblies intact when they are moved.
-            for &node in &self.components[ci] {
-                for p in &mut self.positions[self.node_pts_start[node]
-                    ..self.node_pts_start[node] + self.node_pts_count[node]]
-                {
-                    p[0] += delta[0];
-                    p[1] += delta[1];
-                }
-            }
+            let positions = &mut self.positions;
+            Self::for_component_points(
+                &topo,
+                &self.node_pts_start,
+                &self.node_pts_count,
+                ci,
+                |pi| {
+                    positions[pi][0] += delta[0];
+                    positions[pi][1] += delta[1];
+                },
+            );
         } else {
             // Match Bandage's "nearby pieces" feel for non-linear components:
             // the grabbed physics point follows the cursor exactly, while
@@ -1912,7 +2304,6 @@ impl Layout {
             self.iteration += 1;
             return;
         }
-        let _ = graph;
         let attractor = attractor.filter(|(_, pi)| *pi < total_pts);
         if self.user_positioned && self.converged && attractor.is_none() {
             return;
@@ -1921,27 +2312,35 @@ impl Layout {
             if !self.drag_pbd_to(pos, pi) {
                 self.drag_to(pos, pi);
             }
-            self.prev_drag_force.fill([0.0, 0.0]);
+            self.scratch.prev_drag_force.fill([0.0, 0.0]);
             self.iteration += 1;
             self.converged = false;
             return;
-        } else if self.drag_component.take().is_some() {
+        } else if self.scratch.drag_component.take().is_some() {
             // PBD already leaves a valid constraint-satisfying geometry. Keep
             // the manual placement instead of waking FMMM/FR on release.
-            self.drag_anchor = None;
-            self.drag_lra.fill(f32::INFINITY);
-            self.prev_drag_force.fill([0.0, 0.0]);
+            self.scratch.drag_anchor = None;
+            self.scratch.drag_lra.fill(f32::INFINITY);
+            self.scratch.prev_drag_force.fill([0.0, 0.0]);
             self.iteration += 1;
             self.converged = true;
             return;
         }
 
-        if self.active_points.is_empty() || self.drag_component.is_some_and(|ci| self.fixed[ci]) {
+        let topo = Arc::clone(&self.topo);
+        if topo.active_count == 0 || self.scratch.drag_component.is_some_and(|ci| topo.fixed[ci]) {
             self.iteration += 1;
             self.converged = attractor.is_none();
             return;
         }
-        let k = self.physics_spacing;
+        // The springs follow from the graph this layout was built for.
+        let springs = (graph.nodes.len() == self.num_nodes()).then(|| {
+            topo.springs.get_or_init(|| {
+                Springs::build(graph, &self.node_pts_start, &self.node_pts_count, &topo)
+            })
+        });
+        debug_assert!(springs.is_some(), "step() called with a different graph");
+        let k = topo.physics_spacing;
         // Normal relaxation cools over time to settle the graph. During an
         // active grab, keep a larger non-decaying movement allowance so linked
         // segments can continue following even after a long or very large drag.
@@ -1959,49 +2358,51 @@ impl Layout {
         let cell_size = query_r;
         #[cfg(test)]
         let profile_start = web_time::Instant::now();
-        self.grid.rebuild(
-            &self.positions,
-            cell_size,
-            &self.active_points,
-            &self.phys_to_node,
-            &self.comp_ids,
-            self.drag_component,
-        );
-        let grid = &self.grid;
+        let Scratch {
+            drag_component,
+            disp,
+            prev_drag_force,
+            grid,
+            ..
+        } = &mut self.scratch;
+        let drag_component = *drag_component;
+        grid.rebuild(&self.positions, cell_size, &topo, drag_component);
+        let grid = &*grid;
 
         #[cfg(test)]
         let grid_time = profile_start.elapsed();
         // ── Repulsion (parallel) ─────────────────────────────────────────────
         // Zero the reusable displacement buffer.
-        self.disp.fill([0.0, 0.0]);
+        disp.clear();
+        disp.resize(total_pts, [0.0, 0.0]);
+        if prev_drag_force.len() != total_pts {
+            prev_drag_force.clear();
+            prev_drag_force.resize(total_pts, [0.0, 0.0]);
+        }
 
-        // Split borrows so the parallel closure can access immutable fields
-        // while writing into `disp`.
         let positions = &self.positions;
-        let phys_to_node = &self.phys_to_node;
-        let phys_chain = &self.phys_chain_idx;
+        let phys_to_node = &topo.phys_to_node;
+        let phys_chain = &topo.phys_chain_idx;
+        let comp_ids = &topo.comp_ids;
+        let fixed = &topo.fixed;
 
-        self.disp
-            .par_iter_mut()
+        disp.par_iter_mut()
             .enumerate()
             .with_min_len(512)
             .for_each(|(pi, dpv)| {
                 let ni = phys_to_node[pi] as usize;
-                if self.fixed[self.comp_ids[ni]]
-                    || self
-                        .drag_component
-                        .is_some_and(|ci| ci != self.comp_ids[ni])
-                {
+                let ci = comp_ids[ni];
+                if fixed[ci as usize] || drag_component.is_some_and(|d| d != ci as usize) {
                     return;
                 }
                 let ji = phys_chain[pi];
                 let pv = positions[pi];
-                grid.query_nearby(&pv, self.comp_ids[ni], |pj| {
+                grid.query_nearby(&pv, ci, |pj| {
                     if pj == pi {
                         return;
                     }
                     let nj = phys_to_node[pj] as usize;
-                    if self.comp_ids[ni] != self.comp_ids[nj] {
+                    if ci != comp_ids[nj] {
                         return;
                     }
                     if nj == ni {
@@ -2026,42 +2427,40 @@ impl Layout {
         #[cfg(test)]
         let repulsion_time = profile_start.elapsed();
         // ── Hookean springs (cache-friendly SoA, sequential) ─────────────────
-        let disp = &mut self.disp;
-        for i in 0..self.springs_a.len() {
-            let pi = self.springs_a[i] as usize;
-            let pj = self.springs_b[i] as usize;
-            if self
-                .drag_component
-                .is_some_and(|ci| ci != self.comp_ids[self.phys_to_node[pi] as usize])
-            {
-                continue;
+        if let Some(springs) = springs {
+            for i in 0..springs.a.len() {
+                let pi = springs.a[i] as usize;
+                let pj = springs.b[i] as usize;
+                if drag_component.is_some_and(|ci| ci != topo.point_component(pi)) {
+                    continue;
+                }
+                let desired = springs.desired[i];
+                let stiff = springs.stiff[i];
+                if attractor.is_some() && stiff == SPRING_LINEAR_BEND {
+                    // The long cross-junction bend spring exists to restore the
+                    // overview shape after editing. Applying it while the pointer
+                    // is held makes neighbouring linear segments feel unnaturally
+                    // rubber-banded to the grabbed contig.
+                    continue;
+                }
+                let dx = positions[pj][0] - positions[pi][0];
+                let dy = positions[pj][1] - positions[pi][1];
+                let dist = (dx * dx + dy * dy).sqrt().max(0.001);
+                let f = (dist - desired) * stiff;
+                let fx = dx / dist * f;
+                let fy = dy / dist * f;
+                disp[pi][0] += fx;
+                disp[pi][1] += fy;
+                disp[pj][0] -= fx;
+                disp[pj][1] -= fy;
             }
-            let desired = self.springs_desired[i];
-            let stiff = self.springs_stiff[i];
-            if attractor.is_some() && stiff == SPRING_LINEAR_BEND {
-                // The long cross-junction bend spring exists to restore the
-                // overview shape after editing. Applying it while the pointer
-                // is held makes neighbouring linear segments feel unnaturally
-                // rubber-banded to the grabbed contig.
-                continue;
-            }
-            let dx = self.positions[pj][0] - self.positions[pi][0];
-            let dy = self.positions[pj][1] - self.positions[pi][1];
-            let dist = (dx * dx + dy * dy).sqrt().max(0.001);
-            let f = (dist - desired) * stiff;
-            let fx = dx / dist * f;
-            let fy = dy / dist * f;
-            disp[pi][0] += fx;
-            disp[pi][1] += fy;
-            disp[pj][0] -= fx;
-            disp[pj][1] -= fy;
         }
 
         #[cfg(test)]
         let spring_time = profile_start.elapsed();
         // ── Pinned-node drag ─────────────────────────────────────────────────
         let grabbed_pi = if let Some((pos, pi)) = attractor {
-            self.disp[pi] = [0.0, 0.0];
+            disp[pi] = [0.0, 0.0];
             Some((pos, pi))
         } else {
             None
@@ -2069,31 +2468,29 @@ impl Layout {
 
         // ── Clamp and apply ───────────────────────────────────────────────────
         let mut max_move = 0.0_f32;
-        for &pi in &self.active_points {
-            if self
-                .drag_component
-                .is_some_and(|ci| ci != self.comp_ids[self.phys_to_node[pi] as usize])
-            {
+        for pi in 0..total_pts {
+            let ci = topo.point_component(pi);
+            if topo.fixed[ci] || drag_component.is_some_and(|d| d != ci) {
                 continue;
             }
             if attractor.is_some_and(|(_, grabbed)| pi == grabbed) {
                 continue;
             }
-            let raw_dx = self.disp[pi][0];
-            let raw_dy = self.disp[pi][1];
+            let raw_dx = disp[pi][0];
+            let raw_dy = disp[pi][1];
             let (dx, dy) = if attractor.is_some() {
-                let previous = self.prev_drag_force[pi];
+                let previous = prev_drag_force[pi];
                 let filtered = [
                     previous[0] + (raw_dx - previous[0]) * DRAG_FORCE_SMOOTHING,
                     previous[1] + (raw_dy - previous[1]) * DRAG_FORCE_SMOOTHING,
                 ];
-                self.prev_drag_force[pi] = filtered;
+                prev_drag_force[pi] = filtered;
                 (
                     filtered[0] * DRAG_DAMPING_SCALE,
                     filtered[1] * DRAG_DAMPING_SCALE,
                 )
             } else {
-                self.prev_drag_force[pi] = [0.0, 0.0];
+                prev_drag_force[pi] = [0.0, 0.0];
                 (raw_dx, raw_dy)
             };
             let d = (dx * dx + dy * dy).sqrt().max(0.001);
@@ -2105,7 +2502,7 @@ impl Layout {
             }
         }
         if let Some((pos, pi)) = grabbed_pi {
-            self.prev_drag_force[pi] = [0.0, 0.0];
+            prev_drag_force[pi] = [0.0, 0.0];
             self.positions[pi] = pos;
         }
 
@@ -2133,6 +2530,219 @@ impl Layout {
     }
 }
 
+// ── LayoutCache ──────────────────────────────────────────────────────────────
+
+/// Geometry remembered per GFA segment across filter rebuilds.
+///
+/// Each cached segment belongs to a coordinate *frame*: the component it was
+/// last laid out in. A rebuilt component can reuse cached points only when all
+/// of its segments come from one frame with unchanged point counts, so pieces
+/// of a split component keep their shape and a component that is restored
+/// after loosening a filter again regains its original shape. Capturing keeps
+/// a frame's original coordinates while its pieces were only translated by
+/// packing, and starts a new frame once the user moved or re-solved them.
+#[derive(Clone)]
+pub struct LayoutCache {
+    physics_spacing: f32,
+    /// Per GFA segment: frame id, or `NO_INDEX` when never laid out.
+    frame: Vec<u32>,
+    /// Per GFA segment: first point in `points` and the point count.
+    start: Vec<u32>,
+    count: Vec<u8>,
+    points: Vec<Pos2>,
+    next_frame: u32,
+}
+
+impl LayoutCache {
+    /// Remember the current layout of `view` (whose nodes index GFA segments
+    /// `0..segment_count`), keeping older entries for segments not shown.
+    pub fn capture(
+        previous: Option<&LayoutCache>,
+        segment_count: usize,
+        view: &ViewGraph,
+        layout: &Layout,
+    ) -> Self {
+        let previous = previous.filter(|cache| cache.frame.len() == segment_count);
+        let consistent = layout.num_nodes() == view.nodes.len()
+            && view.nodes.iter().all(|node| node.seg_idx < segment_count);
+        let topo = &*layout.topo;
+        let component_count = if consistent {
+            topo.component_count()
+        } else {
+            0
+        };
+
+        // Decide per current component: keep the previous frame (pure
+        // translation), take a new frame, or drop it (non-finite geometry).
+        let mut next_frame = previous.map_or(0, |cache| cache.next_frame);
+        let mut component_frame = vec![NO_INDEX; component_count];
+        let mut keep_previous = vec![false; component_count];
+        for ci in 0..component_count {
+            let nodes = topo.component_nodes(ci);
+            let finite = nodes.iter().all(|&v| {
+                layout
+                    .pts(v as usize)
+                    .iter()
+                    .flatten()
+                    .all(|value| value.is_finite())
+            });
+            if !finite {
+                continue;
+            }
+            if previous.is_some_and(|cache| cache.is_translation(view, layout, nodes)) {
+                keep_previous[ci] = true;
+                continue;
+            }
+            component_frame[ci] = next_frame;
+            next_frame = next_frame.wrapping_add(1);
+            if next_frame == NO_INDEX {
+                next_frame = 0;
+            }
+        }
+
+        let mut node_of_segment = Vec::new();
+        if consistent {
+            node_of_segment = vec![usize::MAX; segment_count];
+            for (node, info) in view.nodes.iter().enumerate() {
+                node_of_segment[info.seg_idx] = node;
+            }
+        }
+        let mut cache = Self {
+            physics_spacing: if component_count > 0 {
+                topo.physics_spacing
+            } else {
+                previous.map_or(BANDAGE_NODE_SEGMENT_LENGTH, |cache| cache.physics_spacing)
+            },
+            frame: vec![NO_INDEX; segment_count],
+            start: vec![0; segment_count],
+            count: vec![0; segment_count],
+            points: Vec::new(),
+            next_frame,
+        };
+        let expected_points = layout.positions.len() + previous.map_or(0, |prev| prev.points.len());
+        cache.points.reserve(expected_points.min(NO_INDEX as usize));
+        for segment in 0..segment_count {
+            let current = node_of_segment
+                .get(segment)
+                .copied()
+                .filter(|&node| node != usize::MAX);
+            match current {
+                Some(node) => {
+                    let ci = topo.node_component(node);
+                    if keep_previous[ci] {
+                        cache.push_from(previous.expect("kept frame"), segment);
+                    } else if component_frame[ci] != NO_INDEX {
+                        cache.push(segment, component_frame[ci], layout.pts(node));
+                    }
+                }
+                None => {
+                    if let Some(previous) = previous
+                        && previous.frame[segment] != NO_INDEX
+                    {
+                        cache.push_from(previous, segment);
+                    }
+                }
+            }
+        }
+        cache.points.shrink_to_fit();
+        cache
+    }
+
+    fn push(&mut self, segment: usize, frame: u32, points: &[Pos2]) {
+        if self.points.len() + points.len() >= NO_INDEX as usize || points.len() > u8::MAX as usize
+        {
+            return;
+        }
+        self.frame[segment] = frame;
+        self.start[segment] = self.points.len() as u32;
+        self.count[segment] = points.len() as u8;
+        self.points.extend_from_slice(points);
+    }
+
+    fn push_from(&mut self, previous: &LayoutCache, segment: usize) {
+        self.push(
+            segment,
+            previous.frame[segment],
+            previous.segment_points(segment),
+        );
+    }
+
+    fn segment_points(&self, segment: usize) -> &[Pos2] {
+        let start = self.start[segment] as usize;
+        &self.points[start..start + self.count[segment] as usize]
+    }
+
+    /// Whether the current geometry of a component equals cached geometry of
+    /// one frame up to a translation (as packing produces).
+    fn is_translation(&self, view: &ViewGraph, layout: &Layout, nodes: &[u32]) -> bool {
+        let first = nodes[0] as usize;
+        let first_segment = view.nodes[first].seg_idx;
+        let frame = self.frame[first_segment];
+        if frame == NO_INDEX || self.count[first_segment] as usize != layout.node_pts_count[first] {
+            return false;
+        }
+        let old = self.segment_points(first_segment)[0];
+        let now = layout.start(first);
+        let delta = [now[0] - old[0], now[1] - old[1]];
+        nodes.iter().all(|&v| {
+            let v = v as usize;
+            let segment = view.nodes[v].seg_idx;
+            self.frame[segment] == frame
+                && self.count[segment] as usize == layout.node_pts_count[v]
+                && layout
+                    .pts(v)
+                    .iter()
+                    .zip(self.segment_points(segment))
+                    .all(|(now, old)| {
+                        (0..2).all(|d| {
+                            let expected = old[d] + delta[d];
+                            let tolerance =
+                                8.0 * f32::EPSILON * (now[d].abs() + old[d].abs() + delta[d].abs())
+                                    + 1.0e-6;
+                            (now[d] - expected).abs() <= tolerance
+                        })
+                    })
+        })
+    }
+
+    /// Components (rows of `components`) whose geometry can be copied.
+    fn reusable_components(
+        &self,
+        graph: &ViewGraph,
+        components: &Csr,
+        counts: &[usize],
+    ) -> Vec<bool> {
+        (0..components.offsets.len() - 1)
+            .map(|ci| {
+                let mut frame = NO_INDEX;
+                components.row(ci).iter().all(|&v| {
+                    let v = v as usize;
+                    let segment = graph.nodes[v].seg_idx;
+                    if segment >= self.frame.len() || self.frame[segment] == NO_INDEX {
+                        return false;
+                    }
+                    if frame == NO_INDEX {
+                        frame = self.frame[segment];
+                    }
+                    self.frame[segment] == frame && self.count[segment] as usize == counts[v]
+                })
+            })
+            .collect()
+    }
+
+    fn copy_points(&self, segment: usize, target: &mut [Pos2]) {
+        target.copy_from_slice(self.segment_points(segment));
+    }
+
+    #[cfg(test)]
+    pub fn heap_bytes(&self) -> usize {
+        self.frame.capacity() * 4
+            + self.start.capacity() * 4
+            + self.count.capacity()
+            + self.points.capacity() * 8
+    }
+}
+
 // ── LayoutParams ─────────────────────────────────────────────────────────────
 
 #[derive(Clone)]
@@ -2152,9 +2762,9 @@ impl Default for LayoutParams {
 
 #[derive(Clone, Default)]
 struct GridIndex {
-    heads: ahash::AHashMap<(usize, i32, i32), usize>,
+    heads: ahash::AHashMap<(u32, i32, i32), u32>,
     // Flat linked buckets avoid a heap allocation for every occupied cell.
-    entries: Vec<(usize, usize)>,
+    entries: Vec<(u32, u32)>,
     cell_size: f32,
 }
 
@@ -2163,32 +2773,30 @@ impl GridIndex {
         &mut self,
         positions: &[Pos2],
         cell_size: f32,
-        active: &[usize],
-        owners: &[u32],
-        components: &[usize],
+        topo: &Topology,
         component_filter: Option<usize>,
     ) {
         self.heads.clear();
         self.entries.clear();
         self.cell_size = cell_size;
-        for &pi in active {
-            if component_filter.is_some_and(|ci| ci != components[owners[pi] as usize]) {
+        for (pi, p) in positions.iter().enumerate() {
+            let ci = topo.point_component(pi);
+            if topo.fixed[ci] || component_filter.is_some_and(|filter| filter != ci) {
                 continue;
             }
-            let p = positions[pi];
             let key = (
-                components[owners[pi] as usize],
+                ci as u32,
                 (p[0] / cell_size).floor() as i32,
                 (p[1] / cell_size).floor() as i32,
             );
             let prev = self
                 .heads
-                .insert(key, self.entries.len())
-                .unwrap_or(usize::MAX);
-            self.entries.push((pi, prev));
+                .insert(key, self.entries.len() as u32)
+                .unwrap_or(NO_INDEX);
+            self.entries.push((pi as u32, prev));
         }
     }
-    fn query_nearby(&self, p: &Pos2, component: usize, mut f: impl FnMut(usize)) {
+    fn query_nearby(&self, p: &Pos2, component: u32, mut f: impl FnMut(usize)) {
         let cx = (p[0] / self.cell_size).floor() as i32;
         let cy = (p[1] / self.cell_size).floor() as i32;
         for dx in -1..=1 {
@@ -2197,10 +2805,10 @@ impl GridIndex {
                     .heads
                     .get(&(component, cx + dx, cy + dy))
                     .copied()
-                    .unwrap_or(usize::MAX);
-                while current != usize::MAX {
-                    let (pi, next) = self.entries[current];
-                    f(pi);
+                    .unwrap_or(NO_INDEX);
+                while current != NO_INDEX {
+                    let (pi, next) = self.entries[current as usize];
+                    f(pi as usize);
                     current = next;
                 }
             }
@@ -2212,104 +2820,167 @@ impl GridIndex {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
-struct DragState {
+struct RunnerControl {
+    stop: bool,
     held: Option<(Pos2, usize)>,
     pending: Option<(Pos2, usize)>,
 }
 
+/// The only state the worker hands back to the UI: positions and progress.
+/// The topology is already shared, so no other copy of the layout exists.
+#[cfg(not(target_arch = "wasm32"))]
+struct Published {
+    positions: Vec<Pos2>,
+    revision: usize,
+    iteration: usize,
+    converged: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct RunnerShared {
+    control: Mutex<RunnerControl>,
+    wake: Condvar,
+    published: Mutex<Published>,
+    running: AtomicBool,
+    #[cfg(test)]
+    wakeups: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl RunnerShared {
+    fn publish(&self, local: &Layout) {
+        if let Ok(mut shared) = self.published.lock() {
+            shared.positions.clone_from(&local.positions);
+            shared.revision = local.revision;
+            shared.iteration = local.iteration;
+            shared.converged = local.converged;
+        }
+    }
+
+    /// Worker loop. Once settled it parks on the condition variable until a
+    /// grab starts or the runner stops, instead of polling.
+    fn run(
+        &self,
+        graph: &ViewGraph,
+        params: &LayoutParams,
+        local: &mut Layout,
+        publish_interval: std::time::Duration,
+    ) {
+        let mut published = web_time::Instant::now();
+        let mut was_dragging = false;
+        loop {
+            #[cfg(test)]
+            self.wakeups.fetch_add(1, AtomicOrdering::Relaxed);
+            let attractor = {
+                let Ok(mut control) = self.control.lock() else {
+                    return;
+                };
+                loop {
+                    if control.stop {
+                        return;
+                    }
+                    // Retain the final cursor update even if release arrives
+                    // before the worker finishes its previous iteration.
+                    let pending = control.pending.take();
+                    let attractor = control.held.or(pending);
+                    if attractor.is_some() || was_dragging || !local.converged {
+                        break attractor;
+                    }
+                    control = match self.wake.wait(control) {
+                        Ok(control) => control,
+                        Err(_) => return,
+                    };
+                }
+            };
+            if was_dragging != attractor.is_some() {
+                local.iteration = 0;
+                local.converged = false;
+            }
+            was_dragging = attractor.is_some();
+            if local.converged && attractor.is_some() {
+                local.converged = false;
+            }
+            local.step(graph, params, attractor);
+            if published.elapsed() >= publish_interval || local.converged {
+                self.publish(local);
+                published = web_time::Instant::now();
+            }
+            if attractor.is_some() {
+                std::thread::sleep(std::time::Duration::from_millis(4));
+            }
+        }
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub struct LayoutRunner {
-    pub layout: Arc<Mutex<Layout>>,
-    pub running: Arc<std::sync::atomic::AtomicBool>,
-    /// Grabbed physics node: (world_pos, physics_node_index).
-    attractor: Arc<Mutex<DragState>>,
+    shared: Arc<RunnerShared>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl LayoutRunner {
+    /// Run `local` on a worker thread. `local` should be a clone of the UI
+    /// snapshot: both share the topology, so only positions are duplicated.
     pub fn from_layout(
         graph: Arc<ViewGraph>,
         params: LayoutParams,
         mut local: Layout,
         publish_interval: std::time::Duration,
     ) -> Self {
-        let layout = Arc::new(Mutex::new(local.clone()));
-        let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let attractor = Arc::new(Mutex::new(DragState::default()));
-
-        let layout2 = layout.clone();
-        let running2 = running.clone();
-        let attractor2 = attractor.clone();
-        std::thread::spawn(move || {
-            let mut published = web_time::Instant::now();
-            let mut was_dragging = false;
-            loop {
-                if !running2.load(std::sync::atomic::Ordering::Relaxed) {
-                    break;
-                }
-                // Retain the final cursor update even if release arrives before
-                // the worker finishes its previous iteration.
-                let att = attractor2.lock().ok().and_then(|mut g| {
-                    let pending = g.pending.take();
-                    g.held.or(pending)
-                });
-                if was_dragging != att.is_some() {
-                    local.iteration = 0;
-                    local.converged = false;
-                }
-                was_dragging = att.is_some();
-                if local.converged && att.is_none() {
-                    std::thread::sleep(std::time::Duration::from_millis(8));
-                    continue;
-                }
-                if local.converged && att.is_some() {
-                    local.converged = false;
-                }
-                local.step(&graph, &params, att);
-                if published.elapsed() >= publish_interval || local.converged {
-                    if let Ok(mut shared) = layout2.lock() {
-                        shared.positions.clone_from(&local.positions);
-                        shared.revision = local.revision;
-                        shared.iteration = local.iteration;
-                        shared.converged = local.converged;
-                    }
-                    published = web_time::Instant::now();
-                }
-                if att.is_some() {
-                    std::thread::sleep(std::time::Duration::from_millis(4));
-                }
-            }
-            if let Ok(mut shared) = layout2.lock() {
-                *shared = local;
-            }
-            running2.store(false, std::sync::atomic::Ordering::Relaxed);
+        // Nothing is published until the worker steps; the UI snapshot already
+        // holds the starting positions.
+        let shared = Arc::new(RunnerShared {
+            control: Mutex::new(RunnerControl::default()),
+            wake: Condvar::new(),
+            published: Mutex::new(Published {
+                positions: Vec::new(),
+                revision: local.revision,
+                iteration: local.iteration,
+                converged: local.converged,
+            }),
+            running: AtomicBool::new(true),
+            #[cfg(test)]
+            wakeups: Default::default(),
         });
-
-        Self {
-            layout,
-            running,
-            attractor,
-        }
+        let worker = Arc::clone(&shared);
+        std::thread::spawn(move || {
+            worker.run(&graph, &params, &mut local, publish_interval);
+            let unpublished = worker
+                .published
+                .lock()
+                .is_ok_and(|shared| shared.revision != local.revision);
+            if unpublished {
+                worker.publish(&local);
+            }
+            worker.running.store(false, AtomicOrdering::Relaxed);
+        });
+        Self { shared }
     }
 
     pub fn stop(&self) {
-        self.running
-            .store(false, std::sync::atomic::Ordering::Relaxed);
+        self.shared.running.store(false, AtomicOrdering::Relaxed);
+        if let Ok(mut control) = self.shared.control.lock() {
+            control.stop = true;
+        }
+        self.shared.wake.notify_all();
     }
 
     pub fn is_running(&self) -> bool {
-        self.running.load(std::sync::atomic::Ordering::Relaxed)
+        self.shared.running.load(AtomicOrdering::Relaxed)
     }
 
+    /// True when the worker has published positions the target lacks.
     pub fn snapshot_changed(&self, target: &Layout) -> bool {
-        self.layout
-            .try_lock()
-            .is_ok_and(|shared| target.revision != shared.revision)
+        self.shared.published.try_lock().is_ok_and(|shared| {
+            target.revision != shared.revision && shared.positions.len() == target.positions.len()
+        })
     }
 
     pub fn update_snapshot(&self, target: &mut Layout) -> bool {
-        if let Ok(shared) = self.layout.try_lock() {
-            if target.revision == shared.revision {
+        if let Ok(shared) = self.shared.published.try_lock() {
+            if target.revision == shared.revision
+                || shared.positions.len() != target.positions.len()
+            {
                 return false;
             }
             target.positions.clone_from(&shared.positions);
@@ -2323,12 +2994,24 @@ impl LayoutRunner {
 
     /// Set the grabbed physics node and cursor world position, or None to release.
     pub fn set_attractor(&self, val: Option<([f32; 2], usize)>) {
-        if let Ok(mut a) = self.attractor.lock() {
-            a.held = val;
+        let wake = if let Ok(mut control) = self.shared.control.lock() {
+            let changed = control.held != val;
+            control.held = val;
             if val.is_some() {
-                a.pending = val;
+                control.pending = val;
             }
+            changed || val.is_some()
+        } else {
+            false
+        };
+        if wake {
+            self.shared.wake.notify_one();
         }
+    }
+
+    #[cfg(test)]
+    fn wakeups(&self) -> usize {
+        self.shared.wakeups.load(AtomicOrdering::Relaxed)
     }
 }
 #[cfg(not(target_arch = "wasm32"))]
@@ -2367,14 +3050,39 @@ mod tests {
                     kind: EdgeKind::Link,
                 })
                 .collect(),
-            seg_to_node: Default::default(),
+            seg_to_node: (0..lengths.len()).map(|i| (i, i)).collect(),
             components: Vec::new(),
         }
     }
 
+    /// Component node lists (as the former `Layout::components`).
+    fn components(layout: &Layout) -> Vec<Vec<usize>> {
+        (0..layout.topo.component_count())
+            .map(|ci| {
+                layout
+                    .topo
+                    .component_nodes(ci)
+                    .iter()
+                    .map(|&v| v as usize)
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn particles(layout: &Layout, ci: usize) -> Vec<usize> {
+        let mut out = Vec::new();
+        Layout::for_component_points(
+            &layout.topo,
+            &layout.node_pts_start,
+            &layout.node_pts_count,
+            ci,
+            |pi| out.push(pi),
+        );
+        out
+    }
+
     fn assert_separated(layout: &Layout) {
-        let bounds: Vec<_> = layout
-            .components
+        let bounds: Vec<_> = components(layout)
             .iter()
             .map(|comp| {
                 let mut lo = [f32::INFINITY; 2];
@@ -2400,8 +3108,8 @@ mod tests {
     }
 
     fn assert_lra_limits(layout: &Layout, ci: usize, anchor: Pos2) {
-        for &pi in &layout.pbd_particles[ci] {
-            let limit = layout.drag_lra[pi];
+        for pi in particles(layout, ci) {
+            let limit = layout.scratch.drag_lra[pi];
             if !limit.is_finite() {
                 continue;
             }
@@ -2415,18 +3123,19 @@ mod tests {
     }
 
     fn assert_pbd_local_residual_bounded(layout: &Layout, ci: usize, max_relative_error: f32) {
-        for &index in &layout.pbd_component_distances[ci] {
-            let c = layout.pbd_distances[index];
-            let a = layout.positions[c.a];
-            let b = layout.positions[c.b];
+        for index in layout.topo.distance_range(ci) {
+            let [a, b] = layout.topo.pbd_distances[index];
+            let rest = layout.rest.distances[index];
+            let a = layout.positions[a as usize];
+            let b = layout.positions[b as usize];
             let length = (b[0] - a[0]).hypot(b[1] - a[1]);
-            let relative_error = (length - c.rest).abs() / c.rest.max(0.001);
+            let relative_error = (length - rest).abs() / rest.max(0.001);
             assert!(
                 relative_error <= max_relative_error,
                 "PBD local residual {:.1}% exceeds {:.1}%: rest {}, current {length}",
                 relative_error * 100.0,
                 max_relative_error * 100.0,
-                c.rest
+                rest
             );
         }
     }
@@ -2468,6 +3177,245 @@ mod tests {
         reference
     }
 
+    /// Induced subgraph keeping `keep` (indices into `full`), with segment
+    /// indices preserved as ViewGraph::from_gfa would.
+    fn subset(full: &ViewGraph, keep: &[usize]) -> ViewGraph {
+        let nodes: Vec<NodeInfo> = keep.iter().map(|&i| full.nodes[i].clone()).collect();
+        let seg_to_node: crate::graph::SegmentNodeMap = nodes
+            .iter()
+            .enumerate()
+            .map(|(ni, node)| (node.seg_idx, ni))
+            .collect();
+        let edges = full
+            .edges
+            .iter()
+            .filter_map(|e| {
+                Some(EdgeInfo {
+                    from: *seg_to_node.get(&full.nodes[e.from].seg_idx)?,
+                    to: *seg_to_node.get(&full.nodes[e.to].seg_idx)?,
+                    ..*e
+                })
+            })
+            .collect();
+        ViewGraph {
+            nodes,
+            edges,
+            seg_to_node,
+            components: Vec::new(),
+        }
+    }
+
+    /// Points of `segment` in `layout` relative to the first point of `origin`.
+    fn relative(view: &ViewGraph, layout: &Layout, origin: usize, segment: usize) -> Vec<Pos2> {
+        let base = layout.start(view.seg_to_node[&origin]);
+        layout
+            .pts(view.seg_to_node[&segment])
+            .iter()
+            .map(|p| [p[0] - base[0], p[1] - base[1]])
+            .collect()
+    }
+
+    fn assert_same_shape(a: (&ViewGraph, &Layout), b: (&ViewGraph, &Layout), segments: &[usize]) {
+        for &segment in segments {
+            let left = relative(a.0, a.1, segments[0], segment);
+            let right = relative(b.0, b.1, segments[0], segment);
+            for (p, q) in left.iter().zip(&right) {
+                assert!(
+                    (p[0] - q[0]).abs() < 0.01 && (p[1] - q[1]).abs() < 0.01,
+                    "segment {segment} changed shape: {p:?} vs {q:?}"
+                );
+            }
+        }
+    }
+
+    /// Linear 0-1-2-3, branched 4..=7, ring 8..=10, singletons 11 and 12.
+    fn mixed_graph() -> ViewGraph {
+        use Strand::Forward as F;
+        graph(
+            &[
+                900.0, 700.0, 800.0, 600.0, 500.0, 500.0, 500.0, 500.0, 400.0, 400.0, 400.0,
+                3000.0, 120.0,
+            ],
+            &[
+                (0, F, 1, F),
+                (1, F, 2, F),
+                (2, F, 3, F),
+                (4, F, 5, F),
+                (4, F, 6, F),
+                (4, F, 7, F),
+                (8, F, 9, F),
+                (9, F, 10, F),
+                (10, F, 8, F),
+            ],
+        )
+    }
+
+    #[test]
+    fn filter_rebuild_reuses_geometry_deterministically() {
+        let cancel = AtomicBool::new(false);
+        let full = mixed_graph();
+        let first = Layout::new_with_graph(&full);
+        let cache = LayoutCache::capture(None, full.nodes.len(), &full, &first);
+
+        // Drop the branched component and one singleton.
+        let filtered = subset(&full, &[0, 1, 2, 3, 8, 9, 10, 11]);
+        let (a, report) =
+            Layout::try_new_reusing(&filtered, LayoutBackend::Rust, &cancel, &cache).unwrap();
+        let (b, _) =
+            Layout::try_new_reusing(&filtered, LayoutBackend::Rust, &cancel, &cache).unwrap();
+        assert_eq!(a.positions, b.positions, "rebuild must be deterministic");
+        assert_eq!(report.reused_components, report.components);
+        assert!(report.node_reused.iter().all(|&reused| reused));
+        assert_same_shape((&full, &first), (&filtered, &a), &[0, 1, 2, 3]);
+        assert_same_shape((&full, &first), (&filtered, &a), &[8, 9, 10]);
+        assert_separated(&a);
+
+        // Loosening the filter again restores every component, including the
+        // ones that were hidden, from the cache.
+        let cache = LayoutCache::capture(Some(&cache), full.nodes.len(), &filtered, &a);
+        let (again, report) =
+            Layout::try_new_reusing(&full, LayoutBackend::Rust, &cancel, &cache).unwrap();
+        assert_eq!(report.reused_components, report.components);
+        assert_same_shape((&full, &first), (&full, &again), &[4, 5, 6, 7]);
+        assert_same_shape((&full, &first), (&full, &again), &[0, 1, 2, 3]);
+        assert_separated(&again);
+    }
+
+    #[test]
+    fn split_pieces_keep_their_frame_and_merge_back() {
+        let cancel = AtomicBool::new(false);
+        let full = mixed_graph();
+        let first = Layout::new_with_graph(&full);
+        let cache = LayoutCache::capture(None, full.nodes.len(), &full, &first);
+
+        // Removing segment 1 splits the chain into {0} and {2, 3}.
+        let split = subset(&full, &[0, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+        let (pieces, report) =
+            Layout::try_new_reusing(&split, LayoutBackend::Rust, &cancel, &cache).unwrap();
+        assert_eq!(report.reused_components, report.components);
+        assert_same_shape((&full, &first), (&split, &pieces), &[2, 3]);
+
+        let cache = LayoutCache::capture(Some(&cache), full.nodes.len(), &split, &pieces);
+        let (merged, report) =
+            Layout::try_new_reusing(&full, LayoutBackend::Rust, &cancel, &cache).unwrap();
+        assert_eq!(report.reused_components, report.components);
+        assert_same_shape((&full, &first), (&full, &merged), &[0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn edited_and_unseen_components_are_handled() {
+        let cancel = AtomicBool::new(false);
+        let full = mixed_graph();
+        // Start from a filtered view: the branched component was never laid out.
+        let filtered = subset(&full, &[0, 1, 2, 3, 8, 9, 10, 11, 12]);
+        let mut first = Layout::new_with_graph(&filtered);
+        let grabbed = first.node_pts_start[filtered.seg_to_node[&1]];
+        let target = [
+            first.positions[grabbed][0] + 300.0,
+            first.positions[grabbed][1] - 90.0,
+        ];
+        first.drag_preview_to(target, grabbed);
+        let cache = LayoutCache::capture(None, full.nodes.len(), &filtered, &first);
+
+        let (rebuilt, report) =
+            Layout::try_new_reusing(&full, LayoutBackend::Rust, &cancel, &cache).unwrap();
+        assert_eq!(report.reused_components + 1, report.components);
+        assert!(!report.node_reused[full.seg_to_node[&4]]);
+        // The user's drag survives the rebuild.
+        assert_same_shape((&filtered, &first), (&full, &rebuilt), &[0, 1, 2, 3]);
+        assert_separated(&rebuilt);
+
+        // Nothing reusable: identical to a fresh layout.
+        let empty = LayoutCache::capture(
+            None,
+            full.nodes.len(),
+            &subset(&full, &[]),
+            &Layout::empty(),
+        );
+        let (fresh, report) =
+            Layout::try_new_reusing(&full, LayoutBackend::Rust, &cancel, &empty).unwrap();
+        assert!(!report.reused_any());
+        assert_eq!(fresh.positions, Layout::new_with_graph(&full).positions);
+    }
+
+    #[test]
+    fn clones_share_topology_and_runner_parks_when_settled() {
+        use Strand::Forward as F;
+        use std::time::Duration;
+        let graph = Arc::new(graph(
+            &[1200.0, 1200.0, 1200.0],
+            &[(0, F, 1, F), (1, F, 2, F)],
+        ));
+        let mut snapshot = Layout::new_with_graph(&graph);
+        assert!(snapshot.converged);
+        let local = snapshot.clone();
+        assert!(Arc::ptr_eq(&snapshot.topo, &local.topo));
+        assert!(Arc::ptr_eq(&snapshot.node_pts_start, &local.node_pts_start));
+        assert!(snapshot.scratch.disp.is_empty() && snapshot.scratch.drag_lra.is_empty());
+
+        let runner = LayoutRunner::from_layout(
+            graph.clone(),
+            LayoutParams::default(),
+            local,
+            Duration::ZERO,
+        );
+        let wait_for = |condition: &dyn Fn() -> bool| {
+            let start = web_time::Instant::now();
+            while !condition() {
+                assert!(
+                    start.elapsed() < Duration::from_secs(10),
+                    "runner timed out"
+                );
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        std::thread::sleep(Duration::from_millis(40));
+        let idle = runner.wakeups();
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(
+            runner.wakeups(),
+            idle,
+            "a settled runner must park, not poll"
+        );
+        assert!(
+            !runner.update_snapshot(&mut snapshot),
+            "nothing published yet"
+        );
+
+        let grabbed = snapshot.node_pts_start[1] + 1;
+        let target = [
+            snapshot.positions[grabbed][0] + 400.0,
+            snapshot.positions[grabbed][1],
+        ];
+        runner.set_attractor(Some((target, grabbed)));
+        wait_for(&|| runner.snapshot_changed(&snapshot));
+        assert!(runner.update_snapshot(&mut snapshot));
+        assert_eq!(snapshot.positions[grabbed], target);
+
+        runner.set_attractor(None);
+        let start = web_time::Instant::now();
+        while !(runner.update_snapshot(&mut snapshot) && snapshot.converged) && !snapshot.converged
+        {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "release timed out"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(snapshot.positions[grabbed], target);
+        std::thread::sleep(Duration::from_millis(40));
+        let idle = runner.wakeups();
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(
+            runner.wakeups(),
+            idle,
+            "runner must park again after release"
+        );
+
+        runner.stop();
+        wait_for(&|| !runner.is_running());
+    }
+
     #[test]
     fn skyline_matches_exhaustive_placements_without_overlap() {
         // Mixed widths, sloped envelopes and empty columns exercise shapes
@@ -2495,7 +3443,7 @@ mod tests {
             placements, reference,
             "packing order and tie-breaks changed"
         );
-        let mut occupied = HashSet::new();
+        let mut occupied = std::collections::HashSet::new();
         for (shape, &(x, y)) in shapes.iter().zip(&placements) {
             for c in 0..shape.width as usize {
                 for row in shape.bottom[c]..=shape.top[c] {
@@ -2599,10 +3547,11 @@ mod tests {
         let graph = graph(&[100.0, 100.0, 100.0], &[(1, F, 2, F)]);
         let layout = Layout::new_with_graph(&graph);
 
-        assert_eq!(layout.components[0], vec![0]);
-        assert_eq!(layout.components[1].len(), 2);
-        assert!(layout.components[1].contains(&1));
-        assert!(layout.components[1].contains(&2));
+        let components = components(&layout);
+        assert_eq!(components[0], vec![0]);
+        assert_eq!(components[1].len(), 2);
+        assert!(components[1].contains(&1));
+        assert!(components[1].contains(&2));
     }
 
     #[test]
@@ -2613,7 +3562,7 @@ mod tests {
             &[(0, F, 1, R), (1, R, 2, F), (2, F, 0, F), (3, F, 3, F)],
         );
         let mut layout = Layout::new_with_graph(&graph);
-        assert_eq!(layout.circular.iter().filter(|&&v| v).count(), 2);
+        assert_eq!(layout.topo.circular.iter().filter(|&&v| v).count(), 2);
         assert_separated(&layout);
         let expected_link = bandage_equivalent_spacing(&graph) * GRAPH_EDGE_RATIO;
         for e in &graph.edges {
@@ -2649,7 +3598,7 @@ mod tests {
         use Strand::{Forward as F, Reverse as R};
         let graph = graph(&[600.0, 600.0], &[(0, F, 1, F), (1, F, 0, F), (1, R, 0, R)]);
         let layout = Layout::new_with_graph(&graph);
-        assert!(layout.circular[0]);
+        assert!(layout.topo.circular[0]);
     }
 
     #[test]
@@ -2700,8 +3649,8 @@ mod tests {
         use Strand::Forward as F;
         let graph = graph(&[1200.0, 1200.0, 1200.0], &[(0, F, 1, F), (1, F, 2, F)]);
         let mut layout = Layout::new_with_graph(&graph);
-        let ci = layout.comp_ids[1];
-        assert!(layout.linear[ci]);
+        let ci = layout.topo.comp_ids[1] as usize;
+        assert!(layout.topo.linear[ci]);
 
         let grabbed = layout.node_pts_start[1] + layout.node_pts_count[1] / 2;
         let target = [
@@ -2727,8 +3676,8 @@ mod tests {
             &[(0, F, 1, F), (0, F, 2, F), (0, F, 3, F)],
         );
         let mut layout = Layout::new_with_graph(&graph);
-        let ci = layout.comp_ids[0];
-        assert!(!layout.linear[ci]);
+        let ci = layout.topo.comp_ids[0] as usize;
+        assert!(!layout.topo.linear[ci]);
 
         let follower_before = layout.center(3);
         let grabbed = layout.node_pts_start[0] + layout.node_pts_count[0] / 2;
@@ -2765,9 +3714,9 @@ mod tests {
             &[(0, F, 1, F), (1, F, 2, F), (2, F, 0, F)],
         );
         let mut layout = Layout::new_with_graph(&graph);
-        let ci = layout.comp_ids[0];
-        assert!(layout.circular[ci]);
-        let initial_area = layout.pbd_ring_area[ci].abs();
+        let ci = layout.topo.comp_ids[0] as usize;
+        assert!(layout.topo.circular[ci]);
+        let initial_area = layout.rest.ring_area[ci].abs();
         assert!(initial_area > 0.01);
 
         let grabbed = layout.node_pts_start[0] + layout.node_pts_count[0] / 2;
@@ -2792,7 +3741,7 @@ mod tests {
                 .all(|value| value.is_finite())
         );
 
-        let area = polygon_signed_area(&layout.positions, &layout.pbd_ring_paths[ci]).abs();
+        let area = polygon_signed_area(&layout.positions, layout.topo.ring_paths.row(ci)).abs();
         assert!(
             area > initial_area * 0.35,
             "ring collapsed too far: area {area}, initial {initial_area}"
@@ -2845,6 +3794,32 @@ mod tests {
         );
     }
 
+    /// Opt-in memory accounting for a local assembly: heap bytes of the
+    /// view graph, one layout copy, the shared topology and a rebuild cache.
+    #[test]
+    #[ignore = "set GFA_BENCH_PATH to a local GFA file"]
+    fn memory_breakdown() {
+        let path = std::env::var("GFA_BENCH_PATH").expect("GFA_BENCH_PATH is required");
+        let gfa = crate::gfa::parse_gfa(&path).unwrap();
+        let view = ViewGraph::from_gfa(&gfa, &crate::filter::FilterParams::default());
+        let layout = Layout::new_with_graph(&view);
+        let worker = layout.clone();
+        let (per_copy, shared) = layout.heap_bytes();
+        let cache = LayoutCache::capture(None, gfa.segments.len(), &view, &layout);
+        let mb = |bytes: usize| bytes as f64 / 1.0e6;
+        let segments = view.nodes.len().max(1) as f64;
+        println!(
+            "segments={} points={} per_copy={:.1}MB shared={:.1}MB ({:.1} B/segment) worker_copy={:.1}MB rebuild_cache={:.1}MB",
+            view.nodes.len(),
+            layout.positions.len(),
+            mb(per_copy),
+            mb(shared),
+            shared as f64 / segments,
+            mb(worker.heap_bytes().0),
+            mb(cache.heap_bytes()),
+        );
+    }
+
     /// Opt-in benchmark against a local assembly, without opening a GUI.
     #[test]
     #[ignore = "set GFA_BENCH_PATH to a local GFA file"]
@@ -2870,8 +3845,8 @@ mod tests {
             path,
             graph.nodes.len(),
             graph.edges.len(),
-            layout.components.len(),
-            layout.circular.iter().filter(|&&v| v).count(),
+            layout.topo.component_count(),
+            layout.topo.circular.iter().filter(|&&v| v).count(),
             layout.positions.len(),
             parse_time,
             init,
@@ -2884,9 +3859,9 @@ mod tests {
             serde_json::to_writer(
                 file,
                 &serde_json::json!({
-                    "positions": layout.positions, "starts": layout.node_pts_start,
-                    "counts": layout.node_pts_count, "components": layout.comp_ids,
-                    "circular": layout.circular
+                    "positions": layout.positions, "starts": &*layout.node_pts_start,
+                    "counts": &*layout.node_pts_count, "components": layout.topo.comp_ids,
+                    "circular": layout.topo.circular
                 }),
             )
             .unwrap();
@@ -2929,7 +3904,7 @@ mod tests {
             ],
         );
         let layout = Layout::new_with_graph_backend(&graph, LayoutBackend::Bandage);
-        assert!(!layout.active_points.is_empty());
+        assert!(layout.topo.active_count > 0);
         assert!(
             layout.converged,
             "native FMMM must succeed without falling back"
