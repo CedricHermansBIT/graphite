@@ -7,7 +7,7 @@
 use web_time::{Duration, Instant};
 
 use egui::containers::panel::Panel;
-use egui::{Color32, Context, Key, Modifiers, Pos2, Rect, Response, Vec2};
+use egui::{Context, Key, Modifiers, Pos2, Rect, Response, Vec2};
 
 use crate::{
     export::{AssemblyStats, FigureOptions, copy_sequence_to_clipboard},
@@ -885,6 +885,7 @@ impl AppCore {
             fitted,
             missing_values,
             missing_color: params.missing_color,
+            canvas_background: params.canvas_background,
         }
     }
 

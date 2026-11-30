@@ -615,6 +615,8 @@ pub struct LegendInfo {
     /// Visible segments without a value for the active mode.
     pub missing_values: usize,
     pub missing_color: Color32,
+    /// Canvas background the colormap slice is chosen for.
+    pub canvas_background: Color32,
 }
 
 impl Default for LegendInfo {
@@ -626,6 +628,7 @@ impl Default for LegendInfo {
             fitted: false,
             missing_values: 0,
             missing_color: Color32::GRAY,
+            canvas_background: ThemePreset::Graphite.canvas_background(),
         }
     }
 }
@@ -1634,9 +1637,13 @@ pub fn legend_labels(legend: &LegendInfo) -> Option<[String; 3]> {
 pub fn draw_legend(ui: &mut Ui, legend: &LegendInfo) {
     match legend.mode {
         ColorMode::Depth | ColorMode::ReadCount => {
-            color_ramp(ui, crate::render::depth_color_for_legend);
+            let background = legend.canvas_background;
+            color_ramp(ui, |t| crate::render::depth_color_on(t, background));
         }
-        ColorMode::Length => color_ramp(ui, crate::render::length_color_for_legend),
+        ColorMode::Length => {
+            let background = legend.canvas_background;
+            color_ramp(ui, |t| crate::render::length_color_on(t, background));
+        }
         ColorMode::Uniform => {
             hint(ui, "All segments use the same color.");
             return;

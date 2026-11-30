@@ -1532,17 +1532,6 @@ pub fn color_for_node(node: &NodeInfo, params: &RenderParams) -> Color32 {
     node_color(node, params)
 }
 
-/// Depth/read-count ramp for dark canvases (the default Graphite theme).
-/// Use [`depth_color_on`] with the canvas background for other themes.
-pub fn depth_color_for_legend(t: f32) -> Color32 {
-    depth_color_on(t, RenderParams::default().canvas_background)
-}
-
-/// Length ramp for dark canvases; see [`length_color_on`] for light themes.
-pub fn length_color_for_legend(t: f32) -> Color32 {
-    length_color_on(t, RenderParams::default().canvas_background)
-}
-
 pub fn format_bp(bp: usize) -> String {
     if bp >= 1_000_000 {
         format!("{:.1} Mbp", bp as f64 / 1_000_000.0)
