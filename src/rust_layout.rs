@@ -944,11 +944,11 @@ fn prolong_positions(
             if start < end {
                 let mut sum = [0.0f32; 2];
                 let mut count = 0.0f32;
-                for constraint in start..end {
+                for (constraint, entry) in (start..).zip(&prolongation.constraints[start..end]) {
                     let Constraint {
                         neighbour_parent,
                         lambda,
-                    } = prolongation.constraints[constraint];
+                    } = *entry;
                     let other = coarse_positions[neighbour_parent as usize];
                     let base = [
                         own_sun[0] + lambda * (other[0] - own_sun[0]),

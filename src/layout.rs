@@ -1710,9 +1710,10 @@ impl Layout {
             for i in range.start..range.end - 1 {
                 let a = samples[i];
                 let b = samples[i + 1];
-                for pi in a..=b {
-                    let t = (pi - a) as f32 / (b - a) as f32;
-                    self.positions[pi] = [
+                let span = (b - a) as f32;
+                for (offset, position) in self.positions[a..=b].iter_mut().enumerate() {
+                    let t = offset as f32 / span;
+                    *position = [
                         output[i][0] * (1.0 - t) + output[i + 1][0] * t,
                         output[i][1] * (1.0 - t) + output[i + 1][1] * t,
                     ];
