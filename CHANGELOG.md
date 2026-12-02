@@ -27,6 +27,7 @@
 - Moving segments in very large components updates at most the nearest ~16k
   layout points and their links. The minimap refresh waits until release, and
   movement history records only the points that moved.
+- Long drags preserve segment lengths and put any excess stretch into links.
 - The Move tool grabs on press, follows even small pointer movements, and
   keeps the displayed placement on release. It picks within 6 px of a
   segment, shows grab cursors, and pans when the press starts on empty canvas.

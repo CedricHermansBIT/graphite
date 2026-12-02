@@ -74,13 +74,13 @@ branching cyclic components are handled by FMMM rather than forced into one ring
 
 In Grab (`G`) mode, Graphite uses a separate Position-Based Dynamics
 interaction layer rather than rerunning FMMM/Rust layout forces. The same PBD
-solver handles linear, branched, circular and isolated components. Adjacent
-physics points and GFA links use hard distance constraints, so softness comes
-from bending rather than longitudinal stretch. Each grab also computes Long
-Range Attachment limits from shortest rest-length paths through the component;
-this prevents visible global stretching when local constraint corrections would
-otherwise propagate too slowly. Skip-one constraints provide soft bending only
-inside contigs, leaving GFA junctions as flexible hinges. Unambiguous circular
+solver handles linear, branched, circular and isolated components. Distance
+constraints pull linked segments along, and Long Range Attachment limits from
+shortest rest-length paths help the motion propagate. For large components the
+grab admits whole segments into a region of at most 16,384 movable points.
+A final pass restores the original lengths within each segment, so any remaining
+stretch is visible in the links. Skip-one constraints resist bending within
+segments, leaving GFA junctions as flexible hinges. Unambiguous circular
 components additionally use weak area preservation so a ring can deform without
 immediately collapsing flat. Releasing the pointer preserves the manual PBD
 placement instead of waking the force-directed layout again.

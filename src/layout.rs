@@ -84,9 +84,8 @@ const PBD_ITERATIONS: usize = 12;
 const PBD_BEND_STIFFNESS: f32 = 0.18;
 const PBD_RING_AREA_STIFFNESS: f32 = 0.08;
 
-/// A drag moves at most this many points: in a larger component only the
-/// points geodesically nearest the grabbed one move and the rest hold still,
-/// so a grab in a million-segment pangenome costs as much as one in a plasmid.
+/// A drag moves at most this many points. Large components admit whole
+/// segments in order of distance from the grab, so the boundary only cuts links.
 const DRAG_REGION_POINTS: usize = 16_384;
 
 /// Component packing first builds a coarse rectangular arrangement, then
@@ -490,6 +489,30 @@ fn satisfy_distance_between(
     }
 }
 
+/// Place a chain outwards from a fixed point, keeping the directions from
+/// the PBD solution and restoring the original length of each step.
+fn place_drag_chain<'a>(
+    mut candidate: Pos2,
+    steps: impl Iterator<Item = (&'a mut Pos2, &'a f32)>,
+    mut direction: Pos2,
+) {
+    let mut placed = candidate;
+    for (point, &length) in steps {
+        let dx = point[0] - candidate[0];
+        let dy = point[1] - candidate[1];
+        candidate = *point;
+        let norm = (dx * dx + dy * dy).sqrt();
+        if norm > f32::EPSILON {
+            direction = [dx / norm, dy / norm];
+        }
+        placed = [
+            placed[0] + direction[0] * length,
+            placed[1] + direction[1] * length,
+        ];
+        *point = placed;
+    }
+}
+
 fn layout_hash(mut value: u64) -> u64 {
     value = value.wrapping_add(0x9E37_79B9_7F4A_7C15);
     value = (value ^ (value >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -842,10 +865,9 @@ struct Scratch {
 }
 
 /// What the current grab may move (see [`DRAG_REGION_POINTS`]). A local
-/// region holds the points nearest the grabbed one (those with a finite
-/// `drag_lra` limit); every other point, including the far ends of
-/// constraints that leave the region, stays put. Local regions are solved
-/// on a dense copy of their points, which keeps the solve in cache.
+/// region holds nearby segments in their entirety. Points outside those
+/// segments stay put. Local regions are solved on a dense copy of their
+/// points, which keeps the solve in cache.
 #[derive(Clone)]
 struct DragRegion {
     local: bool,
@@ -2153,8 +2175,11 @@ impl Layout {
         }
         lra[pi] = 0.0;
 
-        // A local region stops after settling its quota; entries still
-        // tentative at that point are reset so membership means "finite".
+        // Reserve room for all points of a segment on first reaching it.
+        // Only traverse admitted segments so a fixed boundary can split links
+        // but can never pin one end of a movable segment.
+        let mut segments = ahash::AHashSet::new();
+        let mut remaining = DRAG_REGION_POINTS;
         let mut settled: Vec<(u32, f32)> = Vec::new();
         let mut touched: Vec<u32> = Vec::new();
         let mut heap = BinaryHeap::new();
@@ -2168,10 +2193,16 @@ impl Layout {
                 continue;
             }
             if local {
-                settled.push((node as u32, cost));
-                if settled.len() >= DRAG_REGION_POINTS {
-                    break;
+                let segment = topo.phys_to_node[node] as usize;
+                if !segments.contains(&segment) {
+                    let count = self.node_pts_count[segment];
+                    if count > remaining {
+                        continue;
+                    }
+                    remaining -= count;
+                    segments.insert(segment);
                 }
+                settled.push((node as u32, cost));
             }
             for &[next, constraint] in topo.adjacency(node) {
                 let next = next as usize;
@@ -2199,7 +2230,6 @@ impl Layout {
             for &(point, cost) in &settled {
                 lra[point as usize] = cost;
             }
-            let lra = &*lra;
             let rest = &*self.rest;
             let mut points: Vec<u32> = settled.iter().map(|&(point, _)| point).collect();
             let mut local_index: ahash::AHashMap<u32, u32> = points
@@ -2229,14 +2259,9 @@ impl Layout {
                     (local_pair(topo.pbd_distances[index]), rest.distances[index])
                 })
                 .collect();
-            let mut nodes: Vec<usize> = settled
-                .iter()
-                .map(|&(point, _)| topo.phys_to_node[point as usize] as usize)
-                .collect();
+            let mut nodes: Vec<_> = segments.into_iter().collect();
             nodes.sort_unstable();
-            nodes.dedup();
             // Bends are ordered by their first point within a component.
-            // Look up the touched segments without scanning the whole component.
             let range = topo.bend_range(ci);
             let component_bends = &topo.pbd_bends[range.clone()];
             let mut bends = Vec::new();
@@ -2247,11 +2272,13 @@ impl Layout {
                 }
                 let start = self.node_pts_start[node] as u32;
                 let offset = component_bends.partition_point(|pair| pair[0] < start);
-                for (i, &pair) in component_bends[offset..offset + count].iter().enumerate() {
-                    if pair.iter().any(|&point| lra[point as usize].is_finite()) {
-                        bends.push((local_pair(pair), rest.bends[range.start + offset + i]));
-                    }
-                }
+                let lengths = &rest.bends[range.start + offset..range.start + offset + count];
+                bends.extend(
+                    component_bends[offset..offset + count]
+                        .iter()
+                        .zip(lengths)
+                        .map(|(&pair, &length)| (local_pair(pair), length)),
+                );
             }
             DragRegion {
                 local,
@@ -2407,12 +2434,40 @@ impl Layout {
         );
     }
 
+    /// Give segment lengths the last word when a finite drag solve cannot
+    /// satisfy every constraint. The remaining extension goes into links.
+    fn project_drag_segment_lengths(&mut self, pi: usize) {
+        let region = self.scratch.drag_region.as_ref().unwrap();
+        let grabbed_node = self.topo.phys_to_node[pi] as usize;
+        for &node in region.nodes.iter() {
+            let start = self.node_pts_start[node];
+            let end = start + self.node_pts_count[node] - 1;
+            // Intra-segment constraints are consecutive and are stored before
+            // the link constraints in particle adjacency.
+            let [next, constraint] = self.topo.adjacency(start)[0];
+            debug_assert_eq!(next as usize, start + 1);
+            let constraint = constraint as usize;
+            let lengths = &self.rest.distances[constraint..constraint + end - start];
+            let pivot = if node == grabbed_node {
+                pi
+            } else if self.scratch.drag_lra[start] <= self.scratch.drag_lra[end] {
+                start
+            } else {
+                end
+            };
+            let (left, right) = self.positions[start..=end].split_at_mut(pivot - start);
+            let (before, after) = lengths.split_at(pivot - start);
+            let anchor = right[0];
+            place_drag_chain(anchor, left.iter_mut().zip(before).rev(), [-1.0, 0.0]);
+            place_drag_chain(anchor, right[1..].iter_mut().zip(after), [1.0, 0.0]);
+        }
+    }
+
     /// Generic Position-Based Dynamics manipulation for every component type.
-    /// Hard distance constraints prevent stretch, LRA prevents slow global
-    /// extension on long/branched graphs, soft skip-one constraints provide
-    /// bend resistance inside contigs, and circular components weakly preserve
-    /// their enclosed area. GFA junctions have no bend constraint and therefore
-    /// remain flexible hinges.
+    /// Distance and long-range attachment constraints pull linked segments
+    /// along. Soft skip-one constraints resist bending within segments, and
+    /// circular components weakly preserve their area. A final projection
+    /// of the individual segments leaves any unresolved stretch in links.
     fn drag_pbd_to(&mut self, pos: Pos2, pi: usize) -> bool {
         let Some(ci) = self.prepare_pbd_drag(pi) else {
             return false;
@@ -2422,6 +2477,7 @@ impl Layout {
         if let Some(mut region) = self.scratch.drag_region.take_if(|region| region.local) {
             self.drag_local_region(&mut region, pos);
             self.scratch.drag_region = Some(region);
+            self.project_drag_segment_lengths(pi);
             return true;
         }
         let topo = Arc::clone(&self.topo);
@@ -2486,7 +2542,7 @@ impl Layout {
             self.project_lra(ci, pi);
         }
 
-        self.positions[pi] = pos;
+        self.project_drag_segment_lengths(pi);
         true
     }
 
@@ -3283,20 +3339,21 @@ mod tests {
         }
     }
 
-    fn assert_pbd_local_residual_bounded(layout: &Layout, ci: usize, max_relative_error: f32) {
+    fn assert_drag_segment_lengths(layout: &Layout, ci: usize) {
         for index in layout.topo.distance_range(ci) {
             let [a, b] = layout.topo.pbd_distances[index];
+            if b != a + 1
+                || layout.topo.phys_to_node[a as usize] != layout.topo.phys_to_node[b as usize]
+            {
+                continue;
+            }
             let rest = layout.rest.distances[index];
             let a = layout.positions[a as usize];
             let b = layout.positions[b as usize];
             let length = (b[0] - a[0]).hypot(b[1] - a[1]);
-            let relative_error = (length - rest).abs() / rest.max(0.001);
             assert!(
-                relative_error <= max_relative_error,
-                "PBD local residual {:.1}% exceeds {:.1}%: rest {}, current {length}",
-                relative_error * 100.0,
-                max_relative_error * 100.0,
-                rest
+                (length - rest).abs() <= 0.02 + rest * 0.001,
+                "intra-segment length changed from {rest} to {length}"
             );
         }
     }
@@ -3779,11 +3836,7 @@ mod tests {
         assert_eq!(layout.positions[grabbed], target);
 
         assert_lra_limits(&layout, ci, target);
-        // PBD is iterative: local constraints need not be exact after a fixed
-        // interaction budget. The hard global anti-stretch invariant is LRA;
-        // individual constraints are allowed a bounded residual while the
-        // interaction stays responsive.
-        assert_pbd_local_residual_bounded(&layout, ci, 0.25);
+        assert_drag_segment_lengths(&layout, ci);
     }
 
     #[test]
@@ -3821,7 +3874,7 @@ mod tests {
         );
 
         assert_lra_limits(&layout, ci, target);
-        assert_pbd_local_residual_bounded(&layout, ci, 0.25);
+        assert_drag_segment_lengths(&layout, ci);
     }
 
     #[test]
@@ -3859,6 +3912,49 @@ mod tests {
     }
 
     #[test]
+    fn far_drag_stretches_links_instead_of_short_segments() {
+        use Strand::Forward as F;
+        let n = 9_000;
+        let lengths: Vec<_> = (0..n)
+            .map(|node| if node % 8 == 0 { 180.0 } else { 12.0 })
+            .collect();
+        let edges: Vec<_> = (0..n - 1).map(|i| (i, F, i + 1, F)).collect();
+        let graph = graph(&lengths, &edges);
+        let mut layout = Layout::new_with_graph(&graph);
+        let grabbed = layout.node_pts_start[n / 2];
+        let target = [
+            layout.positions[grabbed][0],
+            layout.positions[grabbed][1] + 250_000.0,
+        ];
+        layout.drag_preview_to(target, grabbed);
+        assert_eq!(layout.positions[grabbed], target);
+        let region = layout.scratch.drag_region.as_ref().unwrap();
+        assert!(region.local);
+        assert!(region.movable <= DRAG_REGION_POINTS);
+        assert_eq!(
+            region.movable,
+            region
+                .nodes
+                .iter()
+                .map(|&node| layout.node_pts_count[node])
+                .sum::<usize>(),
+            "the drag boundary must fall between complete segments"
+        );
+
+        let ci = layout.topo.point_component(grabbed);
+        assert_drag_segment_lengths(&layout, ci);
+        let stretched_link = layout.topo.distance_range(ci).any(|index| {
+            let [a, b] = layout.topo.pbd_distances[index];
+            let (a, b) = (a as usize, b as usize);
+            let pa = layout.positions[a];
+            let pb = layout.positions[b];
+            layout.topo.phys_to_node[a] != layout.topo.phys_to_node[b]
+                && (pa[0] - pb[0]).hypot(pa[1] - pb[1]) - layout.rest.distances[index] > 100.0
+        });
+        assert!(stretched_link, "the links must take up the extra distance");
+    }
+
+    #[test]
     fn pbd_circular_drag_preserves_lengths_and_open_area() {
         use Strand::Forward as F;
         let graph = graph(
@@ -3880,11 +3976,7 @@ mod tests {
         assert_eq!(layout.positions[grabbed], target);
 
         assert_lra_limits(&layout, ci, target);
-        // Do not impose the open-chain local-strain threshold on a ring.
-        // A circular component is deliberately allowed to deform into a long
-        // oval while remaining globally bounded by LRA and retaining an open
-        // enclosed area. Individual local constraints can therefore have a
-        // larger residual than in linear or branched components.
+        assert_drag_segment_lengths(&layout, ci);
         assert!(
             layout
                 .positions
