@@ -255,58 +255,72 @@ fn background_session_uses_stable_snapshot_and_source_cannot_be_overwritten() {
 }
 
 #[test]
-fn movement_undo_redo_restores_exact_positions() {
+fn move_tool_grabs_on_press_and_tracks_small_moves_through_release() {
     let directory = tempfile::tempdir().unwrap();
     let context = Context::default();
     let mut app = loaded_app(&context, directory.path());
-    app.core.grabbed_phys = Some(0);
-    {
-        let (core, load_state) = (&mut app.core, &app.load_state);
-        if let LoadState::Loaded {
-            view,
-            layout_snapshot,
-            ..
-        } = load_state
-        {
-            core.begin_edit(layout_snapshot, view, 0);
-        } else {
-            unreachable!();
-        }
-    }
-    let pending = app.core.pending_edit.as_ref().unwrap();
-    let indices = pending.indices.clone();
-    let (original, changed) = match &mut app.load_state {
+    app.core.interaction_mode = InteractionMode::Grab;
+    let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 700.0));
+    let frame = |app: &mut GfaApp, events| {
+        let mut output = context.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                app.check_loading(ui.ctx());
+                app.canvas(ui);
+            },
+        );
+        output.textures_delta.clear();
+        output
+    };
+    let positions = |app: &GfaApp| match &app.load_state {
         LoadState::Loaded {
             layout_snapshot, ..
-        } => {
-            let original = layout_snapshot.positions.clone();
-            let mut changed = original.clone();
-            for i in indices {
-                changed[i][0] += 73.0;
-            }
-            Arc::make_mut(layout_snapshot)
-                .restore_positions(&changed)
-                .unwrap();
-            (original, changed)
-        }
+        } => layout_snapshot.positions.clone(),
         _ => unreachable!(),
     };
-    app.core.grabbed_phys = None;
-    app.finish_edit();
+    let button = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    frame(&mut app, vec![]);
+    let viewport = app.core.last_viewport.unwrap();
+    let original = positions(&app);
+    let start = viewport.center();
+    app.core.zoom = 1.0;
+    app.core.pan = -Vec2::from(original[0]);
+    frame(&mut app, vec![egui::Event::PointerMoved(start)]);
+    let pressed = frame(&mut app, vec![button(start, true)]);
+    assert_eq!(
+        pressed.platform_output.cursor_icon,
+        egui::CursorIcon::Grabbing
+    );
+    let grabbed = app.core.grabbed_phys.unwrap();
+    assert_eq!(positions(&app), original);
+
+    let moved = start + Vec2::new(1.0, 0.0);
+    frame(&mut app, vec![egui::Event::PointerMoved(moved)]);
+    let held = positions(&app);
+    assert!((held[grabbed][0] - original[grabbed][0] - 1.0).abs() < 0.001);
+    frame(&mut app, vec![]);
+    assert_eq!(positions(&app), held);
+    let released = moved + Vec2::new(2.0, 0.0);
+    frame(&mut app, vec![button(released, false)]);
+    assert!(app.core.grabbed_phys.is_none());
+    let changed = positions(&app);
+    assert!((changed[grabbed][0] - original[grabbed][0] - 3.0).abs() < 0.001);
+
+    frame(&mut app, vec![]);
+    assert_eq!(positions(&app), changed);
     app.undo_redo(false);
-    if let LoadState::Loaded {
-        layout_snapshot, ..
-    } = &app.load_state
-    {
-        assert_eq!(layout_snapshot.positions, original);
-    }
+    assert_eq!(positions(&app), original);
     app.undo_redo(true);
-    if let LoadState::Loaded {
-        layout_snapshot, ..
-    } = &app.load_state
-    {
-        assert_eq!(layout_snapshot.positions, changed);
-    }
+    assert_eq!(positions(&app), changed);
 }
 
 #[test]

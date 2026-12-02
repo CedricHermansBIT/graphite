@@ -42,7 +42,7 @@ pub struct PreparedGraph {
     pub gfa: Arc<GfaGraph>,
     pub stats: AssemblyStats,
     pub view: Arc<ViewGraph>,
-    pub runner: LayoutRunner,
+    pub runner: Option<LayoutRunner>,
     pub snapshot: Layout,
     pub session: Option<Session>,
     /// Geometry to hand to the next rebuild (rebuilds only).
@@ -139,12 +139,14 @@ impl LoadJob {
                 snapshot.restore_positions(&session.positions)?;
             }
             check()?;
-            let runner = LayoutRunner::from_layout(
-                view.clone(),
-                LayoutParams::default(),
-                snapshot.clone(),
-                interval,
-            );
+            let runner = (!snapshot.converged).then(|| {
+                LayoutRunner::from_layout(
+                    view.clone(),
+                    LayoutParams::default(),
+                    snapshot.clone(),
+                    interval,
+                )
+            });
             Ok(PreparedGraph {
                 filter,
                 source,

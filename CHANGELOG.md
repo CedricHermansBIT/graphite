@@ -8,7 +8,7 @@
 - Parallel Rust layout solver: attraction, tree build, coarsening and prolongation
   no longer run serially; ~30% faster at 48 threads with bitwise-identical output.
 - Shared layout topology and compact indices: a 1M-segment graph uses ~0.9 GB
-  instead of ~2.4 GB in the desktop app; the idle layout thread now sleeps.
+  instead of ~2.4 GB in the desktop app.
 - Filter changes reuse existing component geometry (1M segments: 10.7 s → 1.6 s),
   keep the previous graph visible while rebuilding, and preserve selection,
   overlays and zoom.
@@ -24,6 +24,16 @@
   checkbox-based optional filters and unit-aware length entry; sortable component
   table; cached selection summaries; higher-contrast hint text; new empty, error
   and loading screens; web drag-and-drop and `wasm-opt` builds.
+- Moving segments in very large components updates at most the nearest ~16k
+  layout points and their links. The minimap refresh waits until release, and
+  movement history records only the points that moved.
+- The Move tool grabs on press, follows even small pointer movements, and
+  keeps the displayed placement on release. It picks within 6 px of a
+  segment, shows grab cursors, and pans when the press starts on empty canvas.
+- Smoother panning and zooming in dense views of large graphs: finer overview
+  representatives up to 4× fit zoom, and hidden dots and tiny overlapping links
+  are skipped early (HPRC chr22 dense area at 2× fit: 129 ms → 6 ms per
+  frame; 15–34 ms from 4.5× fit inwards, previously 30–57 ms).
 
 ## 0.1.0 — unreleased
 

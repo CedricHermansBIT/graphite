@@ -430,8 +430,7 @@ impl WebApp {
             }
         });
         self.rebuild_job = Some(WebRebuild { cancel, stage });
-        self.core.grabbed_phys = None;
-        self.core.grab_world = None;
+        self.core.clear_grab();
         self.core.status_msg = "Updating filtered graph…".into();
     }
 
@@ -828,7 +827,6 @@ impl WebApp {
                 }
                 let response =
                     ui.allocate_response(ui.available_size(), egui::Sense::click_and_drag());
-                let vp = response.rect;
                 if let (Some(view), Some(layout)) = (&self.view, &self.layout) {
                     self.core
                         .prepare_canvas_interaction(&ctx, &response, view, layout);
@@ -838,13 +836,14 @@ impl WebApp {
                 } else {
                     Default::default()
                 };
-                if let Some((target, physics_index)) = grab.target
-                    && let Some(layout) = &mut self.layout
-                {
-                    layout.drag_preview_to(target, physics_index);
-                }
-                if grab.dragging {
-                    ctx.request_repaint();
+                if let (Some(view), Some(layout)) = (&self.view, &mut self.layout) {
+                    if let Some(target) = grab.target {
+                        self.core.move_grab(view, layout, target);
+                    }
+                    if grab.finished {
+                        self.core.finish_edit(layout);
+                        self.core.clear_grab();
+                    }
                 }
 
                 if let (Some(gfa), Some(view), Some(layout)) = (&self.gfa, &self.view, &self.layout)
@@ -945,8 +944,7 @@ impl eframe::App for WebApp {
         {
             let (core, view, layout) = (&mut self.core, &self.view, &self.layout);
             if let (Some(view), Some(layout)) = (view, layout) {
-                let allow_cache = core.grabbed_phys.is_none();
-                core.refresh_render_cache(view, layout, allow_cache);
+                core.refresh_render_cache(view, layout);
             } else {
                 core.render_cache = None;
             }

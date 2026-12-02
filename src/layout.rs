@@ -2,10 +2,10 @@ use rayon::prelude::*;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::ops::Range;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, OnceLock};
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::{Condvar, Mutex};
 
 use crate::gfa::Strand;
 use crate::graph::{EdgeKind, ViewGraph};
@@ -83,6 +83,11 @@ const DRAG_FALLOFF_STRENGTH: f32 = 100.0;
 const PBD_ITERATIONS: usize = 12;
 const PBD_BEND_STIFFNESS: f32 = 0.18;
 const PBD_RING_AREA_STIFFNESS: f32 = 0.08;
+
+/// A drag moves at most this many points: in a larger component only the
+/// points geodesically nearest the grabbed one move and the rest hold still,
+/// so a grab in a million-segment pangenome costs as much as one in a plasmid.
+const DRAG_REGION_POINTS: usize = 16_384;
 
 /// Component packing first builds a coarse rectangular arrangement, then
 /// compacts it using rasterized component silhouettes. A landscape-ish target
@@ -441,11 +446,24 @@ fn satisfy_distance_constraint(
     pinned: usize,
     stiffness: f32,
 ) {
+    satisfy_distance_between(positions, a, b, wanted, a == pinned, b == pinned, stiffness);
+}
+
+/// Move the free ends of `[a, b]` towards length `wanted`; fixed ends stay.
+fn satisfy_distance_between(
+    positions: &mut [Pos2],
+    a: usize,
+    b: usize,
+    wanted: f32,
+    fixed_a: bool,
+    fixed_b: bool,
+    stiffness: f32,
+) {
     let pa = positions[a];
     let pb = positions[b];
     let dx = pb[0] - pa[0];
     let dy = pb[1] - pa[1];
-    let distance = dx.hypot(dy);
+    let distance = (dx * dx + dy * dy).sqrt();
     if distance <= 0.001 {
         return;
     }
@@ -453,7 +471,7 @@ fn satisfy_distance_constraint(
     let error = (distance - wanted) * stiffness;
     let correction = [dx / distance * error, dy / distance * error];
 
-    match (a == pinned, b == pinned) {
+    match (fixed_a, fixed_b) {
         (true, false) => {
             positions[b][0] -= correction[0];
             positions[b][1] -= correction[1];
@@ -813,6 +831,7 @@ struct Scratch {
     drag_anchor: Option<usize>,
     drag_component: Option<usize>,
     drag_lra: Vec<f32>,
+    drag_region: Option<DragRegion>,
     /// Reusable displacement buffer — zeroed at the start of each step.
     disp: Vec<Pos2>,
     /// Low-pass filtered drag force from the previous iteration. This smooths
@@ -820,6 +839,31 @@ struct Scratch {
     /// long-range pull on connected segments.
     prev_drag_force: Vec<Pos2>,
     grid: GridIndex,
+}
+
+/// What the current grab may move (see [`DRAG_REGION_POINTS`]). A local
+/// region holds the points nearest the grabbed one (those with a finite
+/// `drag_lra` limit); every other point, including the far ends of
+/// constraints that leave the region, stays put. Local regions are solved
+/// on a dense copy of their points, which keeps the solve in cache.
+#[derive(Clone)]
+struct DragRegion {
+    local: bool,
+    /// Global indices of the solved points: the `movable` region points
+    /// (the grabbed one first), then the fixed far ends of boundary
+    /// constraints. Empty unless local.
+    points: Vec<u32>,
+    movable: usize,
+    /// LRA limit of each movable point.
+    limits: Vec<f32>,
+    /// Constraints with a movable end, as local indices and rest length, in
+    /// component order.
+    distances: Vec<([u32; 2], f32)>,
+    bends: Vec<([u32; 2], f32)>,
+    /// Dense positions of `points`, reused between drag frames.
+    buffer: Vec<Pos2>,
+    /// View nodes whose geometry the grab can change, ascending.
+    nodes: Arc<[usize]>,
 }
 
 /// How much geometry a filter rebuild could take from a [`LayoutCache`].
@@ -2047,6 +2091,7 @@ impl Layout {
         self.user_positioned = true;
         self.scratch.drag_component = None;
         self.scratch.drag_anchor = None;
+        self.scratch.drag_region = None;
         self.scratch.drag_lra.fill(f32::INFINITY);
         self.scratch.disp.fill([0.0; 2]);
         self.scratch.prev_drag_force.fill([0.0; 2]);
@@ -2086,12 +2131,20 @@ impl Layout {
         let topo = &*self.topo;
         let ci = topo.point_component(pi);
         let scratch = &mut self.scratch;
-        if scratch.drag_anchor == Some(pi) && scratch.drag_component == Some(ci) {
+        if scratch.drag_anchor == Some(pi)
+            && scratch.drag_component == Some(ci)
+            && scratch.drag_region.is_some()
+        {
             return Some(ci);
         }
 
         scratch.drag_component = Some(ci);
         scratch.drag_anchor = Some(pi);
+        let mut component_points = 0;
+        let local = !topo.component_nodes(ci).iter().all(|&node| {
+            component_points += self.node_pts_count[node as usize];
+            component_points <= DRAG_REGION_POINTS
+        });
         let lra = &mut scratch.drag_lra;
         if lra.len() == self.positions.len() {
             lra.fill(f32::INFINITY);
@@ -2100,6 +2153,10 @@ impl Layout {
         }
         lra[pi] = 0.0;
 
+        // A local region stops after settling its quota; entries still
+        // tentative at that point are reset so membership means "finite".
+        let mut settled: Vec<(u32, f32)> = Vec::new();
+        let mut touched: Vec<u32> = Vec::new();
         let mut heap = BinaryHeap::new();
         heap.push(HeapState {
             cost: 0.0,
@@ -2110,6 +2167,12 @@ impl Layout {
             if cost > lra[node] {
                 continue;
             }
+            if local {
+                settled.push((node as u32, cost));
+                if settled.len() >= DRAG_REGION_POINTS {
+                    break;
+                }
+            }
             for &[next, constraint] in topo.adjacency(node) {
                 let next = next as usize;
                 if topo.point_component(next) != ci {
@@ -2117,6 +2180,9 @@ impl Layout {
                 }
                 let next_cost = cost + self.rest.distances[constraint as usize];
                 if next_cost < lra[next] {
+                    if local && lra[next] == f32::INFINITY {
+                        touched.push(next as u32);
+                    }
                     lra[next] = next_cost;
                     heap.push(HeapState {
                         cost: next_cost,
@@ -2126,7 +2192,191 @@ impl Layout {
             }
         }
 
+        let region = if local {
+            for &point in &touched {
+                lra[point as usize] = f32::INFINITY;
+            }
+            for &(point, cost) in &settled {
+                lra[point as usize] = cost;
+            }
+            let lra = &*lra;
+            let rest = &*self.rest;
+            let mut points: Vec<u32> = settled.iter().map(|&(point, _)| point).collect();
+            let mut local_index: ahash::AHashMap<u32, u32> = points
+                .iter()
+                .enumerate()
+                .map(|(index, &point)| (point, index as u32))
+                .collect();
+            let mut local_pair = |[a, b]: [u32; 2]| {
+                [a, b].map(|point| {
+                    *local_index.entry(point).or_insert_with(|| {
+                        points.push(point);
+                        (points.len() - 1) as u32
+                    })
+                })
+            };
+            let mut distance_ids: Vec<u32> = settled
+                .iter()
+                .flat_map(|&(point, _)| topo.adjacency(point as usize))
+                .map(|&[_, constraint]| constraint)
+                .collect();
+            distance_ids.sort_unstable();
+            distance_ids.dedup();
+            let distances = distance_ids
+                .into_iter()
+                .map(|index| {
+                    let index = index as usize;
+                    (local_pair(topo.pbd_distances[index]), rest.distances[index])
+                })
+                .collect();
+            let mut nodes: Vec<usize> = settled
+                .iter()
+                .map(|&(point, _)| topo.phys_to_node[point as usize] as usize)
+                .collect();
+            nodes.sort_unstable();
+            nodes.dedup();
+            // Bends are ordered by their first point within a component.
+            // Look up the touched segments without scanning the whole component.
+            let range = topo.bend_range(ci);
+            let component_bends = &topo.pbd_bends[range.clone()];
+            let mut bends = Vec::new();
+            for &node in &nodes {
+                let count = self.node_pts_count[node].saturating_sub(2);
+                if count == 0 {
+                    continue;
+                }
+                let start = self.node_pts_start[node] as u32;
+                let offset = component_bends.partition_point(|pair| pair[0] < start);
+                for (i, &pair) in component_bends[offset..offset + count].iter().enumerate() {
+                    if pair.iter().any(|&point| lra[point as usize].is_finite()) {
+                        bends.push((local_pair(pair), rest.bends[range.start + offset + i]));
+                    }
+                }
+            }
+            DragRegion {
+                local,
+                points,
+                movable: settled.len(),
+                limits: settled.iter().map(|&(_, cost)| cost).collect(),
+                distances,
+                bends,
+                buffer: Vec::new(),
+                nodes: nodes.into(),
+            }
+        } else {
+            let mut nodes: Vec<usize> = topo
+                .component_nodes(ci)
+                .iter()
+                .map(|&v| v as usize)
+                .collect();
+            nodes.sort_unstable();
+            DragRegion {
+                local,
+                points: Vec::new(),
+                movable: 0,
+                limits: Vec::new(),
+                distances: Vec::new(),
+                bends: Vec::new(),
+                buffer: Vec::new(),
+                nodes: nodes.into(),
+            }
+        };
+        scratch.drag_region = Some(region);
+
         Some(ci)
+    }
+
+    /// View nodes the grab of physics point `pi` can move, once a drag of
+    /// that point has started.
+    pub fn drag_nodes(&self, pi: usize) -> Option<&Arc<[usize]>> {
+        (self.scratch.drag_anchor == Some(pi))
+            .then_some(self.scratch.drag_region.as_ref())
+            .flatten()
+            .map(|region| &region.nodes)
+    }
+
+    /// Capture the positions that a grab can change before applying its first move.
+    pub(crate) fn drag_edit_positions(&mut self, pi: usize) -> Vec<(usize, Pos2)> {
+        let Some(ci) = self.prepare_pbd_drag(pi) else {
+            return Vec::new();
+        };
+        let region = self.scratch.drag_region.as_ref().unwrap();
+        if region.local {
+            return region.points[..region.movable]
+                .iter()
+                .map(|&point| (point as usize, self.positions[point as usize]))
+                .collect();
+        }
+        let mut before = Vec::new();
+        Self::for_component_points(
+            &self.topo,
+            &self.node_pts_start,
+            &self.node_pts_count,
+            ci,
+            |point| before.push((point, self.positions[point])),
+        );
+        before
+    }
+
+    /// PBD over a local region: like [`Self::drag_pbd_to`], but only the
+    /// region's points move and its boundary constraints pull against fixed
+    /// outside points. The grabbed point is local index 0.
+    fn drag_local_region(&mut self, region: &mut DragRegion, pos: Pos2) {
+        let DragRegion {
+            points,
+            movable,
+            limits,
+            distances,
+            bends,
+            buffer,
+            ..
+        } = region;
+        let movable = *movable;
+        buffer.clear();
+        buffer.extend(points.iter().map(|&point| self.positions[point as usize]));
+        let fixed = |point: u32| point == 0 || point as usize >= movable;
+        let project_lra = |buffer: &mut [Pos2]| {
+            let anchor = buffer[0];
+            for (position, &max_distance) in buffer[1..movable].iter_mut().zip(&limits[1..]) {
+                let dx = position[0] - anchor[0];
+                let dy = position[1] - anchor[1];
+                let distance = (dx * dx + dy * dy).sqrt();
+                if distance > max_distance && distance > 0.001 {
+                    let scale = max_distance / distance;
+                    *position = [anchor[0] + dx * scale, anchor[1] + dy * scale];
+                }
+            }
+        };
+        let satisfy = |buffer: &mut [Pos2], &([a, b], wanted): &([u32; 2], f32), stiffness| {
+            satisfy_distance_between(
+                buffer,
+                a as usize,
+                b as usize,
+                wanted,
+                fixed(a),
+                fixed(b),
+                stiffness,
+            );
+        };
+        for _ in 0..PBD_ITERATIONS {
+            buffer[0] = pos;
+            project_lra(buffer);
+            for constraint in distances.iter() {
+                satisfy(buffer, constraint, 1.0);
+            }
+            for constraint in distances.iter().rev() {
+                satisfy(buffer, constraint, 1.0);
+            }
+            for constraint in bends.iter() {
+                satisfy(buffer, constraint, PBD_BEND_STIFFNESS);
+            }
+            buffer[0] = pos;
+            project_lra(buffer);
+        }
+        buffer[0] = pos;
+        for (&point, &position) in points[..movable].iter().zip(buffer.iter()) {
+            self.positions[point as usize] = position;
+        }
     }
 
     fn project_lra(&mut self, ci: usize, pinned: usize) {
@@ -2148,7 +2398,7 @@ impl Layout {
                 }
                 let dx = positions[pi][0] - anchor[0];
                 let dy = positions[pi][1] - anchor[1];
-                let distance = dx.hypot(dy);
+                let distance = (dx * dx + dy * dy).sqrt();
                 if distance > max_distance && distance > 0.001 {
                     let scale = max_distance / distance;
                     positions[pi] = [anchor[0] + dx * scale, anchor[1] + dy * scale];
@@ -2169,6 +2419,11 @@ impl Layout {
         };
 
         self.user_positioned = true;
+        if let Some(mut region) = self.scratch.drag_region.take_if(|region| region.local) {
+            self.drag_local_region(&mut region, pos);
+            self.scratch.drag_region = Some(region);
+            return true;
+        }
         let topo = Arc::clone(&self.topo);
         let rest = Arc::clone(&self.rest);
         let distances = topo.distance_range(ci);
@@ -2235,15 +2490,13 @@ impl Layout {
         true
     }
 
-    /// Apply the same drag behavior used by the background layout worker to
-    /// the UI snapshot for immediate feedback. Keeping both paths identical is
-    /// important: using generic drag_to() in the UI while the worker applies
-    /// rope constraints makes the two layouts fight and causes visible jumps.
+    /// Apply and retain a manual move on the displayed layout.
     pub fn drag_preview_to(&mut self, pos: Pos2, pi: usize) {
         if !self.drag_pbd_to(pos, pi) {
             self.drag_to(pos, pi);
         }
-        self.converged = false;
+        self.converged = true;
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// Move a whole contig (or a circular assembly) without stretching it.
@@ -2321,6 +2574,7 @@ impl Layout {
             // PBD already leaves a valid constraint-satisfying geometry. Keep
             // the manual placement instead of waking FMMM/FR on release.
             self.scratch.drag_anchor = None;
+            self.scratch.drag_region = None;
             self.scratch.drag_lra.fill(f32::INFINITY);
             self.scratch.prev_drag_force.fill([0.0, 0.0]);
             self.iteration += 1;
@@ -2819,14 +3073,6 @@ impl GridIndex {
 
 // ── LayoutRunner ─────────────────────────────────────────────────────────────
 
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Default)]
-struct RunnerControl {
-    stop: bool,
-    held: Option<(Pos2, usize)>,
-    pending: Option<(Pos2, usize)>,
-}
-
 /// The only state the worker hands back to the UI: positions and progress.
 /// The topology is already shared, so no other copy of the layout exists.
 #[cfg(not(target_arch = "wasm32"))]
@@ -2839,12 +3085,8 @@ struct Published {
 
 #[cfg(not(target_arch = "wasm32"))]
 struct RunnerShared {
-    control: Mutex<RunnerControl>,
-    wake: Condvar,
     published: Mutex<Published>,
     running: AtomicBool,
-    #[cfg(test)]
-    wakeups: std::sync::atomic::AtomicUsize,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2858,8 +3100,6 @@ impl RunnerShared {
         }
     }
 
-    /// Worker loop. Once settled it parks on the condition variable until a
-    /// grab starts or the runner stops, instead of polling.
     fn run(
         &self,
         graph: &ViewGraph,
@@ -2868,46 +3108,11 @@ impl RunnerShared {
         publish_interval: std::time::Duration,
     ) {
         let mut published = web_time::Instant::now();
-        let mut was_dragging = false;
-        loop {
-            #[cfg(test)]
-            self.wakeups.fetch_add(1, AtomicOrdering::Relaxed);
-            let attractor = {
-                let Ok(mut control) = self.control.lock() else {
-                    return;
-                };
-                loop {
-                    if control.stop {
-                        return;
-                    }
-                    // Retain the final cursor update even if release arrives
-                    // before the worker finishes its previous iteration.
-                    let pending = control.pending.take();
-                    let attractor = control.held.or(pending);
-                    if attractor.is_some() || was_dragging || !local.converged {
-                        break attractor;
-                    }
-                    control = match self.wake.wait(control) {
-                        Ok(control) => control,
-                        Err(_) => return,
-                    };
-                }
-            };
-            if was_dragging != attractor.is_some() {
-                local.iteration = 0;
-                local.converged = false;
-            }
-            was_dragging = attractor.is_some();
-            if local.converged && attractor.is_some() {
-                local.converged = false;
-            }
-            local.step(graph, params, attractor);
-            if published.elapsed() >= publish_interval || local.converged {
+        while !local.converged && self.running.load(AtomicOrdering::Relaxed) {
+            local.step(graph, params, None);
+            if local.converged || published.elapsed() >= publish_interval {
                 self.publish(local);
                 published = web_time::Instant::now();
-            }
-            if attractor.is_some() {
-                std::thread::sleep(std::time::Duration::from_millis(4));
             }
         }
     }
@@ -2931,8 +3136,6 @@ impl LayoutRunner {
         // Nothing is published until the worker steps; the UI snapshot already
         // holds the starting positions.
         let shared = Arc::new(RunnerShared {
-            control: Mutex::new(RunnerControl::default()),
-            wake: Condvar::new(),
             published: Mutex::new(Published {
                 positions: Vec::new(),
                 revision: local.revision,
@@ -2940,34 +3143,13 @@ impl LayoutRunner {
                 converged: local.converged,
             }),
             running: AtomicBool::new(true),
-            #[cfg(test)]
-            wakeups: Default::default(),
         });
         let worker = Arc::clone(&shared);
         std::thread::spawn(move || {
             worker.run(&graph, &params, &mut local, publish_interval);
-            let unpublished = worker
-                .published
-                .lock()
-                .is_ok_and(|shared| shared.revision != local.revision);
-            if unpublished {
-                worker.publish(&local);
-            }
             worker.running.store(false, AtomicOrdering::Relaxed);
         });
         Self { shared }
-    }
-
-    pub fn stop(&self) {
-        self.shared.running.store(false, AtomicOrdering::Relaxed);
-        if let Ok(mut control) = self.shared.control.lock() {
-            control.stop = true;
-        }
-        self.shared.wake.notify_all();
-    }
-
-    pub fn is_running(&self) -> bool {
-        self.shared.running.load(AtomicOrdering::Relaxed)
     }
 
     /// True when the worker has published positions the target lacks.
@@ -2992,33 +3174,11 @@ impl LayoutRunner {
         }
         false
     }
-
-    /// Set the grabbed physics node and cursor world position, or None to release.
-    pub fn set_attractor(&self, val: Option<([f32; 2], usize)>) {
-        let wake = if let Ok(mut control) = self.shared.control.lock() {
-            let changed = control.held != val;
-            control.held = val;
-            if val.is_some() {
-                control.pending = val;
-            }
-            changed || val.is_some()
-        } else {
-            false
-        };
-        if wake {
-            self.shared.wake.notify_one();
-        }
-    }
-
-    #[cfg(test)]
-    fn wakeups(&self) -> usize {
-        self.shared.wakeups.load(AtomicOrdering::Relaxed)
-    }
 }
 #[cfg(not(target_arch = "wasm32"))]
 impl Drop for LayoutRunner {
     fn drop(&mut self) {
-        self.stop();
+        self.shared.running.store(false, AtomicOrdering::Relaxed);
     }
 }
 
@@ -3340,7 +3500,7 @@ mod tests {
     }
 
     #[test]
-    fn clones_share_topology_and_runner_parks_when_settled() {
+    fn fallback_runner_publishes_final_layout_and_stops() {
         use Strand::Forward as F;
         use std::time::Duration;
         let graph = Arc::new(graph(
@@ -3349,72 +3509,29 @@ mod tests {
         ));
         let mut snapshot = Layout::new_with_graph(&graph);
         assert!(snapshot.converged);
+        snapshot.converged = false;
         let local = snapshot.clone();
         assert!(Arc::ptr_eq(&snapshot.topo, &local.topo));
         assert!(Arc::ptr_eq(&snapshot.node_pts_start, &local.node_pts_start));
         assert!(snapshot.scratch.disp.is_empty() && snapshot.scratch.drag_lra.is_empty());
 
         let runner = LayoutRunner::from_layout(
-            graph.clone(),
+            graph,
             LayoutParams::default(),
             local,
-            Duration::ZERO,
+            Duration::from_secs(60),
         );
-        let wait_for = |condition: &dyn Fn() -> bool| {
-            let start = web_time::Instant::now();
-            while !condition() {
-                assert!(
-                    start.elapsed() < Duration::from_secs(10),
-                    "runner timed out"
-                );
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        };
-        std::thread::sleep(Duration::from_millis(40));
-        let idle = runner.wakeups();
-        std::thread::sleep(Duration::from_millis(60));
-        assert_eq!(
-            runner.wakeups(),
-            idle,
-            "a settled runner must park, not poll"
-        );
-        assert!(
-            !runner.update_snapshot(&mut snapshot),
-            "nothing published yet"
-        );
-
-        let grabbed = snapshot.node_pts_start[1] + 1;
-        let target = [
-            snapshot.positions[grabbed][0] + 400.0,
-            snapshot.positions[grabbed][1],
-        ];
-        runner.set_attractor(Some((target, grabbed)));
-        wait_for(&|| runner.snapshot_changed(&snapshot));
-        assert!(runner.update_snapshot(&mut snapshot));
-        assert_eq!(snapshot.positions[grabbed], target);
-
-        runner.set_attractor(None);
         let start = web_time::Instant::now();
-        while !(runner.update_snapshot(&mut snapshot) && snapshot.converged) && !snapshot.converged
-        {
+        while runner.shared.running.load(AtomicOrdering::Relaxed) {
             assert!(
                 start.elapsed() < Duration::from_secs(10),
-                "release timed out"
+                "runner timed out"
             );
             std::thread::sleep(Duration::from_millis(1));
         }
-        assert_eq!(snapshot.positions[grabbed], target);
-        std::thread::sleep(Duration::from_millis(40));
-        let idle = runner.wakeups();
-        std::thread::sleep(Duration::from_millis(60));
-        assert_eq!(
-            runner.wakeups(),
-            idle,
-            "runner must park again after release"
-        );
-
-        runner.stop();
-        wait_for(&|| !runner.is_running());
+        assert!(runner.snapshot_changed(&snapshot));
+        assert!(runner.update_snapshot(&mut snapshot));
+        assert!(snapshot.converged);
     }
 
     #[test]
@@ -3705,6 +3822,40 @@ mod tests {
 
         assert_lra_limits(&layout, ci, target);
         assert_pbd_local_residual_bounded(&layout, ci, 0.25);
+    }
+
+    #[test]
+    fn large_component_drag_moves_only_a_local_region() {
+        use Strand::Forward as F;
+        let n = 12_000;
+        let lengths = vec![1200.0; n];
+        let edges: Vec<_> = (0..n - 1).map(|i| (i, F, i + 1, F)).collect();
+        let graph = graph(&lengths, &edges);
+        let mut layout = Layout::new_with_graph(&graph);
+        assert!(layout.positions.len() > DRAG_REGION_POINTS);
+        let ci = layout.topo.comp_ids[n / 2] as usize;
+
+        let before = layout.positions.clone();
+        let grabbed = layout.node_pts_start[n / 2] + layout.node_pts_count[n / 2] / 2;
+        let target = [before[grabbed][0] + 400.0, before[grabbed][1] + 150.0];
+        assert!(layout.drag_pbd_to(target, grabbed));
+        assert_eq!(layout.positions[grabbed], target);
+
+        let moved: Vec<usize> = (0..before.len())
+            .filter(|&pi| layout.positions[pi] != before[pi])
+            .collect();
+        assert!(moved.len() > 100, "the drag should pull its neighbourhood");
+        assert!(moved.len() <= DRAG_REGION_POINTS);
+        let nodes = layout.drag_nodes(grabbed).unwrap();
+        assert!(nodes.len() < n);
+        for &pi in &moved {
+            let node = layout.topo.phys_to_node[pi] as usize;
+            assert!(
+                nodes.binary_search(&node).is_ok(),
+                "moved point {pi} outside the reported nodes"
+            );
+        }
+        assert_lra_limits(&layout, ci, target);
     }
 
     #[test]

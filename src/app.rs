@@ -32,7 +32,7 @@ enum LoadState {
         gfa: Arc<GfaGraph>,
         stats: AssemblyStats,
         view: Arc<ViewGraph>,
-        layout_runner: LayoutRunner,
+        layout_runner: Option<LayoutRunner>,
         layout_snapshot: Arc<Layout>,
         /// Geometry of filtered-out segments, reused by later rebuilds.
         layout_cache: Option<Arc<LayoutCache>>,
@@ -119,9 +119,6 @@ impl GfaApp {
         let rebuild = matches!(request, LoadRequest::Rebuild { .. });
         self.cancel_load();
         self.finish_edit();
-        if let LoadState::Loaded { layout_runner, .. } = &self.load_state {
-            layout_runner.set_attractor(None);
-        }
         self.core.pending_rebuild = None;
         let job = LoadJob::spawn(
             request,
@@ -132,8 +129,7 @@ impl GfaApp {
         );
         let old = std::mem::replace(&mut self.load_state, LoadState::Loading(job));
         self.previous_load = Some(Box::new(old));
-        self.core.grabbed_phys = None;
-        self.core.grab_world = None;
+        self.core.clear_grab();
         if !rebuild {
             // A rebuild keeps drawing the previous graph (and its cache).
             self.core.render_cache = None;
@@ -246,15 +242,15 @@ impl GfaApp {
             layout_snapshot,
             ..
         } = &mut self.load_state
-            && layout_runner.snapshot_changed(layout_snapshot)
-            && layout_runner.update_snapshot(Arc::make_mut(layout_snapshot))
+            && self.core.grabbed_phys.is_none()
+            && let Some(runner) = layout_runner
+            && runner.snapshot_changed(layout_snapshot)
+            && runner.update_snapshot(Arc::make_mut(layout_snapshot))
         {
+            if layout_snapshot.converged {
+                *layout_runner = None;
+            }
             ctx.request_repaint();
-        }
-        if self.core.grabbed_phys.is_none()
-            && matches!(&self.load_state, LoadState::Loaded { layout_snapshot, .. } if layout_snapshot.converged)
-        {
-            self.finish_edit();
         }
         if self
             .output_job
@@ -453,8 +449,7 @@ impl GfaApp {
                 layout_snapshot,
                 ..
             } => {
-                let allow_cache = core.grabbed_phys.is_none();
-                core.refresh_render_cache(view, layout_snapshot, allow_cache);
+                core.refresh_render_cache(view, layout_snapshot);
             }
             // The previous graph stays on screen during a filter rebuild.
             LoadState::Loading(job) if job.is_rebuild() => {}
@@ -512,7 +507,7 @@ impl GfaApp {
                         if let Some((gfa, view, layout)) = preview {
                             let response =
                                 ui.allocate_response(ui.available_size(), egui::Sense::hover());
-                            self.core.refresh_render_cache(&view, &layout, true);
+                            self.core.refresh_render_cache(&view, &layout);
                             self.core
                                 .draw_canvas_contents(ui, &response, &gfa, &view, &layout, false);
                             let viewport = response.rect;
@@ -591,20 +586,22 @@ impl GfaApp {
                     Default::default()
                 };
 
-                let attractor = self.core.grab_world.zip(self.core.grabbed_phys);
                 if let LoadState::Loaded {
+                    view,
                     layout_runner,
                     layout_snapshot,
                     ..
                 } = &mut self.load_state
                 {
-                    layout_runner.set_attractor(attractor);
-                    if let Some((position, physics_index)) = grab.target {
-                        Arc::make_mut(layout_snapshot).drag_preview_to(position, physics_index);
+                    if let Some(target) = grab.target {
+                        *layout_runner = None;
+                        self.core
+                            .move_grab(view, Arc::make_mut(layout_snapshot), target);
                     }
-                }
-                if grab.dragging {
-                    ctx.request_repaint();
+                    if grab.finished {
+                        self.core.finish_edit(layout_snapshot);
+                        self.core.clear_grab();
+                    }
                 }
 
                 if let LoadState::Loaded {
@@ -621,7 +618,7 @@ impl GfaApp {
                         gfa,
                         view,
                         layout_snapshot,
-                        layout_runner.is_running(),
+                        layout_runner.is_some(),
                     );
                 }
             });
@@ -669,7 +666,8 @@ impl eframe::App for GfaApp {
             layout_snapshot,
             ..
         } = &self.load_state
-            && layout_runner.is_running()
+            && layout_runner.is_some()
+            && self.core.grabbed_phys.is_none()
             && !layout_snapshot.converged
         {
             let repaint_interval = if self.remote_ui {

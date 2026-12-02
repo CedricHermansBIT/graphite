@@ -100,7 +100,7 @@ fn rasterize(layout: &Layout, size: [usize; 2]) -> Option<(egui::ColorImage, f32
 
 /// Cached overview of the whole layout in the bottom-right corner. Clicking
 /// or dragging returns the world position to centre; a small button
-/// collapses it. `generation` identifies the current layout geometry.
+/// collapses it. A missing generation defers thumbnail refresh during a drag.
 pub fn draw_minimap(
     ui: &mut egui::Ui,
     viewport: Rect,
@@ -108,7 +108,7 @@ pub fn draw_minimap(
     zoom: f32,
     pan: Vec2,
     theme: ThemePreset,
-    generation: u64,
+    generation: Option<u64>,
 ) -> Option<[f32; 2]> {
     if layout.positions.is_empty() {
         return None;
@@ -139,11 +139,14 @@ pub fn draw_minimap(
     let id = ui.id().with("assembly_minimap_texture");
     let stored: Option<Thumbnail> = ctx.data(|data| data.get_temp(id));
     let stale = stored.as_ref().is_none_or(|thumb| {
-        thumb.size != size
-            || (thumb.generation != generation && thumb.built.elapsed().as_millis() >= 250)
+        generation.is_some_and(|generation| {
+            thumb.size != size
+                || (thumb.generation != generation && thumb.built.elapsed().as_millis() >= 250)
+        })
     });
     let thumbnail = if stale {
         let (image, scale, offset) = rasterize(layout, size)?;
+        let generation = generation.unwrap_or(0);
         let thumb = match stored {
             Some(mut thumb) => {
                 thumb.texture.set(image, egui::TextureOptions::LINEAR);
@@ -164,13 +167,10 @@ pub fn draw_minimap(
             },
         };
         ctx.data_mut(|data| data.insert_temp(id, thumb.clone()));
-        if thumb.generation != generation {
-            ctx.request_repaint();
-        }
         thumb
     } else {
         let thumb = stored?;
-        if thumb.generation != generation {
+        if generation.is_some_and(|generation| thumb.generation != generation) {
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
         }
         thumb

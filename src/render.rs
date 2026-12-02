@@ -20,6 +20,7 @@ mod spatial;
 #[cfg(test)]
 mod canvas_bench;
 
+#[cfg(test)]
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -86,8 +87,8 @@ fn edge_bounds(layout: &Layout, edge: &EdgeInfo) -> Bounds {
 }
 
 /// Geometry derived from layout positions and reused while only pan/zoom
-/// changes. While a component is dragged, only its segments and links are
-/// updated (see [`RenderCache::update_nodes`]).
+/// changes. While a segment is dragged, only the segments the drag can move
+/// and their links are updated (see [`RenderCache::update_nodes`]).
 pub struct RenderCache {
     pub revision: usize,
     node_count: usize,
@@ -101,15 +102,18 @@ pub struct RenderCache {
     /// Spatial representatives for the fitted overview, in painter order.
     overview_nodes: Vec<u32>,
     overview_edges: Vec<u32>,
+    /// Finer representatives for views up to [`NEAR_OVERVIEW_SCALE`] times
+    /// closer than the fitted overview.
+    near_nodes: Vec<u32>,
+    near_edges: Vec<u32>,
     /// Items whose geometry changed after the grids were built. They are
     /// skipped in grid results and tested from these short lists instead.
     node_moved: Vec<bool>,
     moved_nodes: Vec<u32>,
     edge_moved: Vec<bool>,
     moved_edges: Vec<u32>,
-    /// Node → incident edges (CSR), built on the first incremental update.
-    node_edges: Option<(Vec<u32>, Vec<u32>)>,
-    drag_component: Option<(usize, Arc<[usize]>)>,
+    /// Node → incident edges (CSR).
+    node_edges: (Vec<u32>, Vec<u32>),
     generation: u64,
     built_at: Instant,
     build_ms: f32,
@@ -143,23 +147,35 @@ impl RenderCache {
             .iter()
             .filter(|bounds| is_finite(bounds))
             .fold(EMPTY_BOUNDS, |acc, bounds| union(acc, *bounds));
-        let ((node_grid, edge_grid), (overview_nodes, overview_edges)) = rayon::join(
+        let representatives = |scale| {
+            rayon::join(
+                || overview_node_representatives(layout, &node_bounds, world_bounds, scale),
+                || overview_edge_representatives(&edge_bounds, world_bounds, scale),
+            )
+        };
+        let ((node_grid, edge_grid), ((overview_nodes, overview_edges), (near_nodes, near_edges))) =
+            rayon::join(
+                || {
+                    rayon::join(
+                        || LooseGrid::build(&node_bounds, |_| true),
+                        || LooseGrid::build(&edge_bounds, |_| true),
+                    )
+                },
+                || {
+                    rayon::join(
+                        || representatives(1),
+                        || representatives(NEAR_OVERVIEW_SCALE),
+                    )
+                },
+            );
+        let (node_edges, (missing_depth, missing_read_count)) = rayon::join(
+            || Self::index_incident_edges(graph),
             || {
                 rayon::join(
-                    || LooseGrid::build(&node_bounds, |_| true),
-                    || LooseGrid::build(&edge_bounds, |_| true),
+                    || graph.nodes.par_iter().any(|node| node.depth.is_none()),
+                    || graph.nodes.par_iter().any(|node| node.read_count.is_none()),
                 )
             },
-            || {
-                rayon::join(
-                    || overview_node_representatives(layout, &node_bounds, world_bounds),
-                    || overview_edge_representatives(&edge_bounds, world_bounds),
-                )
-            },
-        );
-        let (missing_depth, missing_read_count) = rayon::join(
-            || graph.nodes.par_iter().any(|node| node.depth.is_none()),
-            || graph.nodes.par_iter().any(|node| node.read_count.is_none()),
         );
         Self {
             revision: layout.revision(),
@@ -175,10 +191,11 @@ impl RenderCache {
             edge_grid,
             overview_nodes,
             overview_edges,
+            near_nodes,
+            near_edges,
             moved_nodes: Vec::new(),
             moved_edges: Vec::new(),
-            node_edges: None,
-            drag_component: None,
+            node_edges,
             generation: next_generation(),
             built_at: Instant::now(),
             build_ms: start.elapsed().as_secs_f32() * 1000.0,
@@ -219,61 +236,35 @@ impl RenderCache {
         }
     }
 
-    /// Nodes of the connected component containing `node`, cached per grab.
-    pub(crate) fn component_of(&mut self, graph: &ViewGraph, node: usize) -> Arc<[usize]> {
-        if let Some((cached, nodes)) = &self.drag_component
-            && (*cached == node || nodes.contains(&node))
-        {
-            return nodes.clone();
+    fn index_incident_edges(graph: &ViewGraph) -> (Vec<u32>, Vec<u32>) {
+        let node_count = graph.nodes.len();
+        let mut starts = vec![0u32; node_count + 1];
+        for edge in &graph.edges {
+            for node in [edge.from, edge.to] {
+                if node < node_count {
+                    starts[node + 1] += 1;
+                }
+            }
         }
-        let nodes: Arc<[usize]> = graph
-            .components
-            .iter()
-            .find(|component| component.nodes.contains(&node))
-            .map_or_else(
-                || Arc::from(vec![node]),
-                |component| Arc::from(component.nodes.as_slice()),
-            );
-        self.drag_component = Some((node, nodes.clone()));
-        nodes
-    }
-
-    /// The component most recently passed to [`Self::component_of`].
-    pub(crate) fn last_drag_component(&self) -> Option<Arc<[usize]>> {
-        self.drag_component.as_ref().map(|(_, nodes)| nodes.clone())
-    }
-
-    pub(crate) fn forget_drag_component(&mut self) {
-        self.drag_component = None;
+        for index in 1..starts.len() {
+            starts[index] += starts[index - 1];
+        }
+        let mut cursor = starts.clone();
+        let mut list = vec![0u32; starts[node_count] as usize];
+        for (index, edge) in graph.edges.iter().enumerate() {
+            for node in [edge.from, edge.to] {
+                if node < node_count {
+                    list[cursor[node] as usize] = index as u32;
+                    cursor[node] += 1;
+                }
+            }
+        }
+        (starts, list)
     }
 
     /// Recompute geometry for `nodes` and their links after they moved.
     pub(crate) fn update_nodes(&mut self, graph: &ViewGraph, layout: &Layout, nodes: &[usize]) {
-        if self.node_edges.is_none() {
-            let mut starts = vec![0u32; self.node_count + 1];
-            for edge in &graph.edges {
-                for node in [edge.from, edge.to] {
-                    if node < self.node_count {
-                        starts[node + 1] += 1;
-                    }
-                }
-            }
-            for index in 1..starts.len() {
-                starts[index] += starts[index - 1];
-            }
-            let mut cursor = starts.clone();
-            let mut list = vec![0u32; *starts.last().unwrap() as usize];
-            for (index, edge) in graph.edges.iter().enumerate() {
-                for node in [edge.from, edge.to] {
-                    if node < self.node_count {
-                        list[cursor[node] as usize] = index as u32;
-                        cursor[node] += 1;
-                    }
-                }
-            }
-            self.node_edges = Some((starts, list));
-        }
-        let (starts, list) = self.node_edges.as_ref().unwrap();
+        let (starts, list) = &self.node_edges;
         for &node in nodes {
             if node >= self.node_count || node >= layout.num_nodes() {
                 continue;
@@ -323,18 +314,24 @@ impl RenderCache {
     }
 }
 
-fn overview_node_representatives(layout: &Layout, bounds: &[Bounds], world: Bounds) -> Vec<u32> {
-    // At a fitted overview, many nodes land in the same few pixels. Keep
-    // one representative per world-space cell, but retain long segments
-    // whose geometry spans a cell. Selection is added at draw time.
-    const GRID_WIDTH: usize = 384;
-    const GRID_HEIGHT: usize = 256;
+/// Zoomed out, many nodes land in the same few pixels. Keep one
+/// representative per world-space cell (`scale` times finer than a fitted
+/// 1280×720 view needs), but retain long segments whose geometry spans a
+/// cell. Selection is added at draw time.
+fn overview_node_representatives(
+    layout: &Layout,
+    bounds: &[Bounds],
+    world: Bounds,
+    scale: usize,
+) -> Vec<u32> {
+    let grid_width = 384 * scale;
+    let grid_height = 256 * scale;
     if !is_finite(&world) {
         return Vec::new();
     }
-    let cell_w = (world[2] - world[0]).max(1.0) / GRID_WIDTH as f32;
-    let cell_h = (world[3] - world[1]).max(1.0) / GRID_HEIGHT as f32;
-    let mut grid = vec![u32::MAX; GRID_WIDTH * GRID_HEIGHT];
+    let cell_w = (world[2] - world[0]).max(1.0) / grid_width as f32;
+    let cell_h = (world[3] - world[1]).max(1.0) / grid_height as f32;
+    let mut grid = vec![u32::MAX; grid_width * grid_height];
     let mut nodes = Vec::new();
     for (node, b) in bounds.iter().enumerate() {
         if !is_finite(b) {
@@ -347,7 +344,7 @@ fn overview_node_representatives(layout: &Layout, bounds: &[Bounds], world: Boun
         let point = layout.center(node);
         let x = ((point[0] - world[0]) / cell_w) as usize;
         let y = ((point[1] - world[1]) / cell_h) as usize;
-        let cell = &mut grid[y.min(GRID_HEIGHT - 1) * GRID_WIDTH + x.min(GRID_WIDTH - 1)];
+        let cell = &mut grid[y.min(grid_height - 1) * grid_width + x.min(grid_width - 1)];
         if *cell == u32::MAX {
             *cell = node as u32;
         }
@@ -357,47 +354,70 @@ fn overview_node_representatives(layout: &Layout, bounds: &[Bounds], world: Boun
     nodes
 }
 
-fn overview_edge_representatives(bounds: &[Bounds], world: Bounds) -> Vec<u32> {
+fn overview_edge_representatives(bounds: &[Bounds], world: Bounds, scale: usize) -> Vec<u32> {
     // A compact layout can make tens of thousands of links exceed one screen
     // pixel at fit zoom. Retain the longest link in each roughly 2.5-pixel
-    // cell and direction class for a 1280x720 viewport.
-    const GRID_WIDTH: usize = 512;
-    const GRID_HEIGHT: usize = 288;
+    // cell and direction class for a 1280x720 viewport (`scale` times finer).
     const DIRECTIONS: usize = 2;
+    let grid_width = 512 * scale;
+    let grid_height = 288 * scale;
     if !is_finite(&world) {
         return Vec::new();
     }
-    let cell_w = (world[2] - world[0]).max(1.0) / GRID_WIDTH as f32;
-    let cell_h = (world[3] - world[1]).max(1.0) / GRID_HEIGHT as f32;
-    let mut slots = vec![(f32::NEG_INFINITY, u32::MAX); GRID_WIDTH * GRID_HEIGHT * DIRECTIONS];
-    for (index, b) in bounds.iter().enumerate() {
+    let span_sq = |b: &Bounds| {
         let (dx, dy) = (b[2] - b[0], b[3] - b[1]);
-        let span_sq = dx * dx + dy * dy;
-        if !span_sq.is_finite() {
+        dx * dx + dy * dy
+    };
+    let cell_w = (world[2] - world[0]).max(1.0) / grid_width as f32;
+    let cell_h = (world[3] - world[1]).max(1.0) / grid_height as f32;
+    let mut slots = vec![u32::MAX; grid_width * grid_height * DIRECTIONS];
+    for (index, b) in bounds.iter().enumerate() {
+        let span = span_sq(b);
+        if !span.is_finite() {
             continue;
         }
         let x = (((b[0] + b[2]) * 0.5 - world[0]) / cell_w) as usize;
         let y = (((b[1] + b[3]) * 0.5 - world[1]) / cell_h) as usize;
-        let direction = usize::from(dx < dy);
+        let direction = usize::from(b[2] - b[0] < b[3] - b[1]);
         let cell =
-            (y.min(GRID_HEIGHT - 1) * GRID_WIDTH + x.min(GRID_WIDTH - 1)) * DIRECTIONS + direction;
-        if span_sq > slots[cell].0 {
-            slots[cell] = (span_sq, index as u32);
+            (y.min(grid_height - 1) * grid_width + x.min(grid_width - 1)) * DIRECTIONS + direction;
+        let slot = &mut slots[cell];
+        if *slot == u32::MAX || span > span_sq(&bounds[*slot as usize]) {
+            *slot = index as u32;
         }
     }
     let mut selected: Vec<u32> = slots
         .into_iter()
-        .filter_map(|(_, index)| (index != u32::MAX).then_some(index))
+        .filter(|&index| index != u32::MAX)
         .collect();
     selected.sort_unstable();
     selected
 }
 
-fn is_fitted_overview(cache: &RenderCache, viewport: Rect, zoom: f32, node_count: usize) -> bool {
+/// The near overview's representative grids are this many times finer than
+/// the fitted overview's, and serve views up to that much closer.
+const NEAR_OVERVIEW_SCALE: usize = 4;
+
+/// Node and link representatives to draw instead of every visible item, for
+/// large graphs seen from far enough out.
+fn overview_representatives(
+    cache: &RenderCache,
+    viewport: Rect,
+    zoom: f32,
+    node_count: usize,
+) -> Option<(&[u32], &[u32])> {
     let w = cache.world_bounds;
     let fit_zoom = (viewport.width() * 0.85 / (w[2] - w[0]).max(1.0))
         .min(viewport.height() * 0.85 / (w[3] - w[1]).max(1.0));
-    node_count >= 100_000 && zoom <= fit_zoom * 1.05
+    if node_count < 100_000 {
+        None
+    } else if zoom <= fit_zoom * 1.05 {
+        Some((&cache.overview_nodes, &cache.overview_edges))
+    } else if zoom <= fit_zoom * 1.05 * NEAR_OVERVIEW_SCALE as f32 {
+        Some((&cache.near_nodes, &cache.near_edges))
+    } else {
+        None
+    }
 }
 
 /// A screen-sized occupancy map avoids a million hash probes at overview zoom.
@@ -429,16 +449,22 @@ impl DotCells {
     }
 
     fn insert(&mut self, point: Pos2) -> bool {
+        self.insert_bits(point, 1)
+    }
+
+    /// Mark `bits` in the cell under `point`; false if any was already set
+    /// or the point lies outside the map.
+    fn insert_bits(&mut self, point: Pos2, bits: u8) -> bool {
         let x = (point.x / 3.0).floor() as i32 - self.left;
         let y = (point.y / 3.0).floor() as i32 - self.top;
         if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
             return false;
         }
         let cell = &mut self.occupied[y as usize * self.width + x as usize];
-        if *cell != 0 {
+        if *cell & bits != 0 {
             return false;
         }
-        *cell = 1;
+        *cell |= bits;
         true
     }
 }
@@ -571,32 +597,37 @@ pub fn draw_graph_cached(
     );
 }
 
-/// Visible node indices in ascending (painter) order.
+/// Visible node indices in ascending (painter) order. With `overview`
+/// representatives, only those (plus selected and moved nodes) are drawn.
 fn collect_nodes(
     cache: Option<&RenderCache>,
     graph: &ViewGraph,
     layout: &Layout,
     selection: &Selection,
     view: &Bounds,
-    overview: bool,
+    overview: Option<&[u32]>,
     out: &mut Vec<u32>,
 ) {
     let count = graph.nodes.len().min(layout.num_nodes());
-    match cache {
-        Some(cache) if overview => {
-            out.extend_from_slice(&cache.overview_nodes);
+    match (cache, overview) {
+        (Some(cache), Some(representatives)) => {
+            out.extend(
+                representatives
+                    .iter()
+                    .filter(|&&node| intersects(&cache.node_bounds[node as usize], view)),
+            );
             out.extend(selection.nodes.iter().map(|&node| node as u32));
             out.extend_from_slice(&cache.moved_nodes);
             out.retain(|&node| (node as usize) < count);
             out.sort_unstable();
             out.dedup();
         }
-        Some(cache) => {
+        (Some(cache), None) => {
             cache.query_nodes(view, out);
             out.retain(|&node| (node as usize) < count);
-            out.sort_unstable();
+            sort_ids(out);
         }
-        None => out.extend(
+        (None, _) => out.extend(
             (0..count)
                 .filter(|&node| intersects(&points_bounds(layout.pts(node)), view))
                 .map(|node| node as u32),
@@ -610,12 +641,16 @@ fn collect_edges(
     layout: &Layout,
     selection: &Selection,
     view: &Bounds,
-    overview: bool,
+    overview: Option<&[u32]>,
     out: &mut Vec<u32>,
 ) {
-    match cache {
-        Some(cache) if overview => {
-            out.extend_from_slice(&cache.overview_edges);
+    match (cache, overview) {
+        (Some(cache), Some(representatives)) => {
+            out.extend(
+                representatives
+                    .iter()
+                    .filter(|&&edge| intersects(&cache.edge_bounds[edge as usize], view)),
+            );
             if !selection.edges.is_empty() {
                 // Selected links stay visible even if another link
                 // represents their overview cell.
@@ -630,11 +665,11 @@ fn collect_edges(
             out.sort_unstable();
             out.dedup();
         }
-        Some(cache) => {
+        (Some(cache), None) => {
             cache.query_edges(view, out);
-            out.sort_unstable();
+            sort_ids(out);
         }
-        None => out.extend(
+        (None, _) => out.extend(
             graph
                 .edges
                 .iter()
@@ -644,6 +679,19 @@ fn collect_edges(
         ),
     }
 }
+
+/// Ascending painter order; zoomed-out views of large graphs hold millions.
+fn sort_ids(ids: &mut [u32]) {
+    if ids.len() > 65_536 {
+        ids.par_sort_unstable();
+    } else {
+        ids.sort_unstable();
+    }
+}
+
+/// Links shorter than this (screen points) are drawn once per occupancy cell
+/// and direction: in dense views they pile up under the segments.
+const SHORT_LINK: f32 = 4.0;
 
 fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     let channel = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
@@ -697,18 +745,44 @@ pub(crate) fn draw_graph_frame(
     let half_h = params.half_width();
     let view = params.view_bounds(viewport, half_h + 4.0);
     let overview =
-        cache.is_some_and(|cache| is_fitted_overview(cache, viewport, lod, graph.nodes.len()));
+        cache.and_then(|cache| overview_representatives(cache, viewport, lod, graph.nodes.len()));
     let mut ids = Vec::new();
 
     // --- Links (under segments) ---
     if lod > params.edge_visible_min_zoom {
-        collect_edges(cache, graph, layout, selection, &view, overview, &mut ids);
+        collect_edges(
+            cache,
+            graph,
+            layout,
+            selection,
+            &view,
+            overview.map(|(_, edges)| edges),
+            &mut ids,
+        );
         let mut links = MeshBuilder::new(feather);
         let mut selected_links = MeshBuilder::new(feather);
         let width = params.link_width();
         let alpha = params.edge_opacity.clamp(0.0, 1.0) * if params.dim_base { 0.35 } else { 1.0 };
         let color = params.canvas_foreground.gamma_multiply(alpha);
+        // Without selected links, cached bounds reject sub-point and
+        // overlapping short links before their endpoints are looked up.
+        let prefilter = cache.filter(|_| selection.edges.is_empty());
+        let mut short_links = DotCells::new(viewport);
         for &index in &ids {
+            if let Some(cache) = prefilter {
+                let b = cache.edge_bounds[index as usize];
+                let (dx, dy) = ((b[2] - b[0]) * lod, (b[3] - b[1]) * lod);
+                let length_sq = dx * dx + dy * dy;
+                if length_sq.is_nan() || length_sq < 1.0 {
+                    continue;
+                }
+                if length_sq < SHORT_LINK * SHORT_LINK {
+                    let middle = to_screen([(b[0] + b[2]) * 0.5, (b[1] + b[3]) * 0.5]);
+                    if !short_links.insert_bits(middle, if dx >= dy { 1 } else { 2 }) {
+                        continue;
+                    }
+                }
+            }
             let edge = &graph.edges[index as usize];
             let Some((a, b)) = edge_endpoints(layout, edge) else {
                 continue;
@@ -748,7 +822,15 @@ pub(crate) fn draw_graph_frame(
 
     // --- Segments ---
     ids.clear();
-    collect_nodes(cache, graph, layout, selection, &view, overview, &mut ids);
+    collect_nodes(
+        cache,
+        graph,
+        layout,
+        selection,
+        &view,
+        overview.map(|(nodes, _)| nodes),
+        &mut ids,
+    );
     // Like road casings on a map: every rim is drawn before any fill, so
     // touching or overlapping segments merge into one outlined band instead
     // of leaving rim slivers ("whiskers") at each junction. Selected and
@@ -766,7 +848,6 @@ pub(crate) fn draw_graph_frame(
     let rim_width = if half_h >= 2.5 { 1.2 } else { 0.0 };
     for &node_index in &ids {
         let ni = node_index as usize;
-        let node = &graph.nodes[ni];
         let points = layout.pts(ni);
         let bounds = cache.map_or_else(|| points_bounds(points), |cache| cache.node_bounds[ni]);
         let (screen_min, screen_max) = (
@@ -778,6 +859,17 @@ pub(crate) fn draw_graph_frame(
         }
         let is_selected = has_selection && selection.nodes.contains(&ni);
         let is_hovered = frame.hovered == Some(ni);
+        let extent = (screen_max.x - screen_min.x).max(screen_max.y - screen_min.y);
+        let as_dot = points.len() == 1 || extent < 3.0;
+        // Most dots of a dense view land on an occupied cell: skip them
+        // before looking up the segment's attributes.
+        let center = as_dot.then(|| to_screen(points[points.len() / 2]));
+        if let Some(center) = center
+            && !(is_selected || is_hovered || occupied_dots.insert(center))
+        {
+            continue;
+        }
+        let node = &graph.nodes[ni];
         let dimmed = params.dim_base && !is_selected;
         let mut fill = node_color(node, params);
         if dimmed {
@@ -789,20 +881,16 @@ pub(crate) fn draw_graph_frame(
             (&mut base_rim, &mut base)
         };
 
-        let extent = (screen_max.x - screen_min.x).max(screen_max.y - screen_min.y);
-        if points.len() == 1 || extent < 3.0 {
-            let center = to_screen(points[points.len() / 2]);
-            if is_selected || is_hovered || occupied_dots.insert(center) {
-                mesh.dot(
-                    center,
-                    half_h,
-                    if is_selected {
-                        params.selection_color
-                    } else {
-                        fill
-                    },
-                );
-            }
+        if let Some(center) = center {
+            mesh.dot(
+                center,
+                half_h,
+                if is_selected {
+                    params.selection_color
+                } else {
+                    fill
+                },
+            );
             continue;
         }
 
@@ -1428,6 +1516,10 @@ pub(crate) fn draw_hover_card(
     painter.galley(rect.min + vec2(8.0, 6.0), galley, params.canvas_foreground);
 }
 
+/// How far outside a segment's ribbon (in screen points) a hover, click or
+/// grab still picks it.
+const PICK_SLOP: f32 = 6.0;
+
 fn node_distance(points: &[[f32; 2]], screen: Pos2, to_screen: impl Fn([f32; 2]) -> Pos2) -> f32 {
     if points.len() == 1 {
         return to_screen(points[0]).distance(screen);
@@ -1447,7 +1539,7 @@ pub fn hit_test_node(
     params: &RenderParams,
 ) -> Option<usize> {
     let to_screen = params.to_screen(viewport);
-    let tolerance = params.half_width() + 4.0;
+    let tolerance = params.half_width() + PICK_SLOP;
     let mut best: Option<(usize, f32)> = None;
     for ni in 0..graph.nodes.len().min(layout.num_nodes()) {
         let distance = node_distance(layout.pts(ni), screen, to_screen);
@@ -1471,7 +1563,7 @@ pub fn hit_test_node_cached(
         return hit_test_node(screen, viewport, graph, layout, params);
     };
     let to_screen = params.to_screen(viewport);
-    let tolerance = params.half_width() + 4.0;
+    let tolerance = params.half_width() + PICK_SLOP;
     let zoom = params.zoom.max(1e-9);
     let offset = params.pan + viewport.center().to_vec2();
     let world = [(screen.x - offset.x) / zoom, (screen.y - offset.y) / zoom];
@@ -1674,6 +1766,30 @@ mod tests {
     }
 
     #[test]
+    fn near_overview_serves_views_up_to_four_times_closer_than_fit() {
+        let (graph, layout) = random_layout(120_000, 11);
+        let cache = RenderCache::new(&graph, &layout);
+        let viewport = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let w = cache.world_bounds;
+        let fit = (1280.0 * 0.85 / (w[2] - w[0])).min(720.0 * 0.85 / (w[3] - w[1]));
+        let pick = |factor: f32| {
+            overview_representatives(&cache, viewport, fit * factor, graph.nodes.len())
+                .map(|(nodes, edges)| (nodes.len(), edges.len()))
+        };
+        let fitted = (cache.overview_nodes.len(), cache.overview_edges.len());
+        let near = (cache.near_nodes.len(), cache.near_edges.len());
+        assert!(near.0 >= fitted.0 && near.1 > fitted.1);
+        assert_eq!(pick(1.0), Some(fitted));
+        assert_eq!(pick(2.0), Some(near));
+        assert_eq!(pick(4.0), Some(near));
+        assert_eq!(pick(8.0), None);
+        assert!(
+            overview_representatives(&cache, viewport, fit * 2.0, 50_000).is_none(),
+            "small graphs always draw every visible item"
+        );
+    }
+
+    #[test]
     fn overview_edges_keep_longest_and_spatially_distinct_links() {
         let bounds = [
             [45.0, 50.0, 55.0, 50.0],
@@ -1682,7 +1798,7 @@ mod tests {
             [50.0, 45.0, 50.0, 55.0],
         ];
         assert_eq!(
-            overview_edge_representatives(&bounds, [0.0, 0.0, 100.0, 100.0]),
+            overview_edge_representatives(&bounds, [0.0, 0.0, 100.0, 100.0], 1),
             vec![1, 2, 3]
         );
     }
@@ -1756,18 +1872,10 @@ mod tests {
                 &layout,
                 &selection,
                 &view,
-                false,
+                None,
                 &mut cached,
             );
-            collect_nodes(
-                None,
-                &graph,
-                &layout,
-                &selection,
-                &view,
-                false,
-                &mut scanned,
-            );
+            collect_nodes(None, &graph, &layout, &selection, &view, None, &mut scanned);
             assert_eq!(cached, scanned);
             cached.clear();
             scanned.clear();
@@ -1777,18 +1885,10 @@ mod tests {
                 &layout,
                 &selection,
                 &view,
-                false,
+                None,
                 &mut cached,
             );
-            collect_edges(
-                None,
-                &graph,
-                &layout,
-                &selection,
-                &view,
-                false,
-                &mut scanned,
-            );
+            collect_edges(None, &graph, &layout, &selection, &view, None, &mut scanned);
             assert_eq!(cached, scanned);
         }
     }
@@ -1814,18 +1914,10 @@ mod tests {
             &layout,
             &selection,
             &view,
-            false,
+            None,
             &mut cached,
         );
-        collect_nodes(
-            None,
-            &graph,
-            &layout,
-            &selection,
-            &view,
-            false,
-            &mut scanned,
-        );
+        collect_nodes(None, &graph, &layout, &selection, &view, None, &mut scanned);
         assert_eq!(cached, scanned);
         cached.clear();
         scanned.clear();
@@ -1835,18 +1927,10 @@ mod tests {
             &layout,
             &selection,
             &view,
-            false,
+            None,
             &mut cached,
         );
-        collect_edges(
-            None,
-            &graph,
-            &layout,
-            &selection,
-            &view,
-            false,
-            &mut scanned,
-        );
+        collect_edges(None, &graph, &layout, &selection, &view, None, &mut scanned);
         assert_eq!(cached, scanned);
     }
 

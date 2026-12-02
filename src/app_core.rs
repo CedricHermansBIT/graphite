@@ -158,7 +158,7 @@ pub(crate) struct OverlayResolution {
 #[derive(Default)]
 pub(crate) struct GrabInteraction {
     pub(crate) target: Option<([f32; 2], usize)>,
-    pub(crate) dragging: bool,
+    pub(crate) finished: bool,
 }
 
 #[derive(Default)]
@@ -214,8 +214,10 @@ pub(crate) struct AppCore {
     pub(crate) show_selection_panel: bool,
     pub(crate) pending_fit: bool,
     pub(crate) grabbed_phys: Option<usize>,
-    pub(crate) grab_offset: [f32; 2],
-    pub(crate) grab_world: Option<[f32; 2]>,
+    grab_offset: [f32; 2],
+    grab_world: Option<[f32; 2]>,
+    /// Last pointer position of the active Move gesture.
+    grab_pointer: Option<Pos2>,
     /// Both side panels hidden for a full-width canvas (View menu, `H`).
     pub(crate) side_panels_hidden: bool,
     pub(crate) selection_summary: SelectionSummaryCache,
@@ -258,6 +260,7 @@ impl AppCore {
             grabbed_phys: None,
             grab_offset: [0.0; 2],
             grab_world: None,
+            grab_pointer: None,
             side_panels_hidden: false,
             selection_summary: SelectionSummaryCache::default(),
             component_table: ComponentTableState::default(),
@@ -813,9 +816,7 @@ impl AppCore {
         self.zoom = 1.0;
         self.pan = Vec2::ZERO;
         self.pending_fit = true;
-        self.grabbed_phys = None;
-        self.grab_offset = [0.0; 2];
-        self.grab_world = None;
+        self.clear_grab();
     }
 
     /// Reset after a filter rebuild without losing the user's place:
@@ -1033,9 +1034,7 @@ impl AppCore {
         let theme = self.display.theme;
         painter.rect_filled(viewport, 0.0, theme.canvas_background());
 
-        // The drag preview may have moved the grabbed component since the
-        // start of the frame; bring the cache up to date before drawing.
-        self.refresh_render_cache(view, layout, true);
+        self.refresh_render_cache(view, layout);
         let render_params = self.render_params();
 
         let pointer_busy =
@@ -1104,7 +1103,7 @@ impl AppCore {
         let hint = match self.interaction_mode {
             InteractionMode::Pan => None,
             InteractionMode::Select => Some("Select: click a segment or drag a box · Shift adds"),
-            InteractionMode::Grab => Some("Move: drag a segment"),
+            InteractionMode::Grab => Some("Move: drag a segment · drag empty space to pan"),
         };
         let mut text_y = viewport.top() + 8.0;
         if let Some(hint) = hint {
@@ -1150,12 +1149,21 @@ impl AppCore {
         let generation = self
             .render_cache
             .as_ref()
-            .map_or(0, RenderCache::generation);
+            .filter(|_| self.grab_pointer.is_none())
+            .map(RenderCache::generation);
         if let Some(target) =
             draw_minimap(ui, viewport, layout, self.zoom, self.pan, theme, generation)
         {
             self.pan = Vec2::new(-target[0] * self.zoom, -target[1] * self.zoom);
             ctx.request_repaint();
+        }
+
+        if self.interaction_mode == InteractionMode::Grab {
+            if self.grab_pointer.is_some() {
+                ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+            } else if hovered.is_some() {
+                ctx.set_cursor_icon(egui::CursorIcon::Grab);
+            }
         }
 
         if let (Some(pointer), Some(node)) = (hover_pos, hovered) {
@@ -1264,7 +1272,7 @@ impl AppCore {
         }
 
         if response.drag_started_by(egui::PointerButton::Primary) {
-            self.rubber_start = response.interact_pointer_pos();
+            self.rubber_start = press_origin(response);
         }
         if response.drag_stopped()
             && let Some(start) = self.rubber_start.take()
@@ -1300,39 +1308,50 @@ impl AppCore {
             return GrabInteraction::default();
         }
 
-        if response.drag_started_by(egui::PointerButton::Primary) {
+        let primary = egui::PointerButton::Primary;
+        let (pressed, held, released, pointer) = response.ctx.input(|input| {
+            let pointer = &input.pointer;
+            (
+                pointer.button_pressed(primary),
+                input.focused && pointer.primary_down() && response.is_pointer_button_down_on(),
+                input.focused && pointer.button_released(primary),
+                pointer.interact_pos(),
+            )
+        });
+        if pressed
+            && held
+            && let Some(origin) = press_origin(response)
+        {
             self.finish_edit(layout);
-            if let Some(pointer) = response.interact_pointer_pos()
-                && let Some(physics_index) = self.start_grab(pointer, viewport, view, layout)
-            {
-                self.begin_edit(layout, view, physics_index);
+            self.clear_grab();
+            response.request_focus();
+            self.grab_pointer = Some(origin);
+            self.start_grab(origin, viewport, view, layout);
+        }
+
+        let mut target = None;
+        if (held || released)
+            && let (Some(previous), Some(pointer)) = (self.grab_pointer, pointer)
+            && pointer != previous
+        {
+            self.grab_pointer = Some(pointer);
+            if let Some(physics_index) = self.grabbed_phys {
+                let world = (pointer - viewport.center() - self.pan) / self.zoom;
+                let position = [world.x + self.grab_offset[0], world.y + self.grab_offset[1]];
+                self.grab_world = Some(position);
+                target = Some((position, physics_index));
+            } else {
+                self.pan += pointer - previous;
             }
         }
 
-        let dragging = response.dragged_by(egui::PointerButton::Primary);
-        let target = if dragging {
-            response
-                .interact_pointer_pos()
-                .and_then(|pointer| self.update_grab(pointer, viewport))
-        } else {
-            None
-        };
-
-        if response.drag_stopped_by(egui::PointerButton::Primary) {
-            self.finish_edit(layout);
-            self.clear_grab();
+        GrabInteraction {
+            target,
+            finished: !held && self.grab_pointer.is_some(),
         }
-
-        GrabInteraction { target, dragging }
     }
 
-    pub(crate) fn start_grab(
-        &mut self,
-        screen: Pos2,
-        viewport: Rect,
-        view: &ViewGraph,
-        layout: &Layout,
-    ) -> Option<usize> {
+    fn start_grab(&mut self, screen: Pos2, viewport: Rect, view: &ViewGraph, layout: &Layout) {
         let world = (screen - viewport.center() - self.pan) / self.zoom;
         let render_params = self.render_params();
         self.grabbed_phys = hit_test_node_cached(
@@ -1347,25 +1366,14 @@ impl AppCore {
         if let Some(physics_index) = self.grabbed_phys {
             let position = layout.positions[physics_index];
             self.grab_offset = [position[0] - world.x, position[1] - world.y];
+            self.grab_world = Some(position);
         }
-        self.grabbed_phys
-    }
-
-    pub(crate) fn update_grab(
-        &mut self,
-        screen: Pos2,
-        viewport: Rect,
-    ) -> Option<([f32; 2], usize)> {
-        let physics_index = self.grabbed_phys?;
-        let world = (screen - viewport.center() - self.pan) / self.zoom;
-        let target = [world.x + self.grab_offset[0], world.y + self.grab_offset[1]];
-        self.grab_world = Some(target);
-        Some((target, physics_index))
     }
 
     pub(crate) fn clear_grab(&mut self) {
         self.grabbed_phys = None;
         self.grab_world = None;
+        self.grab_pointer = None;
     }
 
     /// Viewport area in which fitted content stays clear of the canvas
@@ -1611,44 +1619,21 @@ impl AppCore {
         sequence
     }
 
-    pub(crate) fn begin_edit(&mut self, layout: &Layout, view: &ViewGraph, physics_index: usize) {
-        let node = layout
-            .node_pts_start
-            .partition_point(|&start| start <= physics_index)
-            .saturating_sub(1);
-        let Some(component) = view
-            .components
-            .iter()
-            .find(|component| component.nodes.contains(&node))
-        else {
-            return;
-        };
-        let point_count: usize = component
-            .nodes
-            .iter()
-            .map(|&node_index| layout.node_pts_count[node_index])
-            .sum();
-        if !History::can_record(point_count) {
-            self.history.clear();
-            self.status_msg =
-                "This component exceeds the undo memory limit; movement will not be recorded."
-                    .into();
-            return;
+    pub(crate) fn move_grab(
+        &mut self,
+        view: &ViewGraph,
+        layout: &mut Layout,
+        (position, physics): ([f32; 2], usize),
+    ) {
+        if self.pending_edit.is_none() {
+            self.pending_edit = Some(PendingEdit {
+                before: layout.drag_edit_positions(physics),
+            });
         }
-
-        let indices: Vec<_> = component
-            .nodes
-            .iter()
-            .flat_map(|&node_index| {
-                let start = layout.node_pts_start[node_index];
-                start..start + layout.node_pts_count[node_index]
-            })
-            .collect();
-        let before = indices
-            .iter()
-            .map(|&index| layout.positions[index])
-            .collect();
-        self.pending_edit = Some(PendingEdit { indices, before });
+        layout.drag_preview_to(position, physics);
+        if let (Some(cache), Some(nodes)) = (&mut self.render_cache, layout.drag_nodes(physics)) {
+            cache.update_nodes(view, layout, nodes);
+        }
     }
 
     pub(crate) fn finish_edit(&mut self, layout: &Layout) {
@@ -1668,8 +1653,7 @@ impl AppCore {
         }
         layout.restore_positions(&positions)?;
         self.render_cache = None;
-        self.grabbed_phys = None;
-        self.grab_world = None;
+        self.clear_grab();
         self.status_msg = if redo {
             "Movement redone."
         } else {
@@ -1680,21 +1664,11 @@ impl AppCore {
     }
 
     /// Keep the render cache in step with the layout:
-    /// - while a component is dragged, only its segments and links are
-    ///   updated (O(component)), including the release publish afterwards;
+    /// - manual moves update their segments and links in `move_grab`;
     /// - while the layout runs, full rebuilds are throttled to ≤ 20% of the
     ///   time (culling may briefly use slightly stale bounds);
     /// - otherwise a new revision triggers a full rebuild.
-    ///
-    /// `allow_cache == false` signals a grab in progress from the frame's
-    /// start; the update then happens in `draw_canvas_contents`, after the
-    /// drag preview has moved the component.
-    pub(crate) fn refresh_render_cache(
-        &mut self,
-        view: &ViewGraph,
-        layout: &Layout,
-        allow_cache: bool,
-    ) {
+    pub(crate) fn refresh_render_cache(&mut self, view: &ViewGraph, layout: &Layout) {
         if layout.positions.is_empty() {
             self.render_cache = None;
             return;
@@ -1707,30 +1681,10 @@ impl AppCore {
             self.render_cache = Some(RenderCache::new(view, layout));
             return;
         };
-        if !allow_cache {
-            return;
-        }
-        if let Some(physics) = self.grabbed_phys {
-            let node = layout
-                .node_pts_start
-                .partition_point(|&start| start <= physics)
-                .saturating_sub(1);
-            let nodes = cache.component_of(view, node);
-            cache.update_nodes(view, layout, &nodes);
-        } else if cache.revision != layout.revision() {
-            if let Some(nodes) = cache.last_drag_component().filter(|_| layout.converged) {
-                // The worker's publish after a release only moved the dragged
-                // component.
-                cache.update_nodes(view, layout, &nodes);
-                cache.forget_drag_component();
-            } else if layout.converged || cache.rebuild_due() {
-                self.render_cache = Some(RenderCache::new(view, layout));
-                return;
-            } else {
-                cache.forget_drag_component();
-            }
-        }
-        if cache.needs_rebuild() && self.grabbed_phys.is_none() {
+        if self.grab_pointer.is_none()
+            && ((cache.revision != layout.revision() && (layout.converged || cache.rebuild_due()))
+                || cache.needs_rebuild())
+        {
             self.render_cache = Some(RenderCache::new(view, layout));
         }
     }
@@ -1742,6 +1696,15 @@ impl AppCore {
     pub(crate) fn invert_selection(&mut self, view: &ViewGraph) {
         self.selection.invert(view.nodes.len());
     }
+}
+
+/// Where the current press began; drags are reported only after the pointer
+/// has moved a few points from there.
+fn press_origin(response: &Response) -> Option<Pos2> {
+    response
+        .ctx
+        .input(|input| input.pointer.press_origin())
+        .or_else(|| response.interact_pointer_pos())
 }
 
 /// World-space shift of the reused segment nearest the viewport centre

@@ -1,13 +1,13 @@
-//! Bounded undo history stores only the component affected by a drag.
+//! Bounded undo history stores only the points a drag moved.
 
 use std::collections::VecDeque;
 
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_EDITS: usize = 20;
 
+/// Positions a grab can change, captured before the first move.
 pub struct PendingEdit {
-    pub indices: Vec<usize>,
-    pub before: Vec<[f32; 2]>,
+    pub before: Vec<(usize, [f32; 2])>,
 }
 
 struct Edit {
@@ -30,9 +30,6 @@ pub struct History {
 }
 
 impl History {
-    pub fn can_record(point_count: usize) -> bool {
-        point_count <= MAX_BYTES / (std::mem::size_of::<usize>() + 16)
-    }
     pub fn clear(&mut self) {
         *self = Self::default();
     }
@@ -44,18 +41,27 @@ impl History {
     }
 
     pub fn record(&mut self, pending: PendingEdit, positions: &[[f32; 2]]) {
-        let after: Vec<_> = pending.indices.iter().map(|&i| positions[i]).collect();
-        if pending.before == after {
+        let mut edit = Edit {
+            indices: Vec::new(),
+            before: Vec::new(),
+            after: Vec::new(),
+        };
+        for (index, before) in pending.before {
+            let Some(&after) = positions.get(index) else {
+                return;
+            };
+            if before != after {
+                edit.indices.push(index);
+                edit.before.push(before);
+                edit.after.push(after);
+            }
+        }
+        if edit.indices.is_empty() {
             return;
         }
         for edit in self.redo.drain(..) {
             self.bytes -= edit.bytes();
         }
-        let edit = Edit {
-            indices: pending.indices,
-            before: pending.before,
-            after,
-        };
         // A single very large action invalidates the chain; never undo past it.
         if edit.bytes() > MAX_BYTES {
             self.clear();
@@ -102,12 +108,11 @@ mod tests {
     fn undo_redo_preserves_other_components_and_new_edit_clears_redo() {
         let mut history = History::default();
         let mut positions = [[1., 2.], [3., 4.], [5., 6.]];
-        let before = positions[1];
+        let before: Vec<_> = positions.into_iter().enumerate().collect();
         positions[1] = [30., 40.];
         history.record(
             PendingEdit {
-                indices: vec![1],
-                before: vec![before],
+                before: before.clone(),
             },
             &positions,
         );
@@ -117,13 +122,7 @@ mod tests {
         assert_eq!(positions[1], [30., 40.]);
         history.apply(&mut positions, false);
         positions[1] = [7., 8.];
-        history.record(
-            PendingEdit {
-                indices: vec![1],
-                before: vec![before],
-            },
-            &positions,
-        );
+        history.record(PendingEdit { before }, &positions);
         assert!(!history.can_redo());
     }
 }

@@ -1,5 +1,4 @@
 use super::*;
-use crate::layout::LayoutParams;
 
 impl GfaApp {
     pub(super) fn start_output(&mut self, path: PathBuf, kind: OutputKind) {
@@ -199,10 +198,8 @@ impl GfaApp {
 
     pub(super) fn undo_redo(&mut self, redo: bool) {
         self.finish_edit();
-        let interval = self.layout_publish_interval();
         let (core, load_state) = (&mut self.core, &mut self.load_state);
         let LoadState::Loaded {
-            view,
             layout_runner,
             layout_snapshot,
             ..
@@ -214,17 +211,9 @@ impl GfaApp {
             return;
         }
 
-        layout_runner.stop();
+        *layout_runner = None;
         match core.apply_history(Arc::make_mut(layout_snapshot), redo) {
-            Ok(true) => {
-                *layout_runner = LayoutRunner::from_layout(
-                    view.clone(),
-                    LayoutParams::default(),
-                    (**layout_snapshot).clone(),
-                    interval,
-                );
-            }
-            Ok(false) => {}
+            Ok(_) => {}
             Err(error) => core.status_msg = error.to_string(),
         }
     }
