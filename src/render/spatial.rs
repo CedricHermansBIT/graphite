@@ -196,7 +196,25 @@ impl LooseGrid {
     }
 
     /// Append to `out` every indexed item whose bounds intersect `query`.
+    #[cfg(test)]
     pub(crate) fn query(&self, query: &Bounds, bounds: &[Bounds], out: &mut Vec<u32>) {
+        self.query_with_limit(query, bounds, out, usize::MAX);
+    }
+
+    /// A finite cell limit samples overcrowded drawing cells in painter order.
+    /// Picking and selection use the exact query.
+    pub(crate) fn query_with_limit(
+        &self,
+        query: &Bounds,
+        bounds: &[Bounds],
+        out: &mut Vec<u32>,
+        cell_limit: usize,
+    ) {
+        let mut append = |item: u32| {
+            if intersects(&bounds[item as usize], query) {
+                out.push(item);
+            }
+        };
         for grid in &self.levels {
             if grid.items.is_empty() {
                 continue;
@@ -228,11 +246,20 @@ impl LooseGrid {
                 continue;
             }
             for row in y0..=y1 {
-                let first = grid.starts[row * grid.cols + x0] as usize;
-                let last = grid.starts[row * grid.cols + x1 + 1] as usize;
-                for &item in &grid.items[first..last] {
-                    if intersects(&bounds[item as usize], query) {
-                        out.push(item);
+                let row_start = row * grid.cols;
+                let first = grid.starts[row_start + x0] as usize;
+                let last = grid.starts[row_start + x1 + 1] as usize;
+                if last - first <= cell_limit {
+                    for &item in &grid.items[first..last] {
+                        append(item);
+                    }
+                } else {
+                    for cell in grid.starts[row_start + x0..=row_start + x1 + 1].windows(2) {
+                        let items = &grid.items[cell[0] as usize..cell[1] as usize];
+                        let stride = items.len().div_ceil(cell_limit).max(1);
+                        for &item in items.iter().step_by(stride) {
+                            append(item);
+                        }
                     }
                 }
             }
@@ -252,6 +279,18 @@ mod tests {
             self.0 ^= self.0 << 17;
             (self.0 >> 40) as f32 / (1u64 << 24) as f32
         }
+    }
+
+    #[test]
+    fn dense_drawing_query_keeps_a_representative_subset_of_exact_hits() {
+        let bounds = vec![[0.0, 0.0, 2.0, 2.0]; 4_096];
+        let grid = LooseGrid::build(&bounds, |_| true);
+        let query = [0.0, 0.0, 2.0, 2.0];
+        let (mut draw, mut exact) = (Vec::new(), Vec::new());
+        grid.query_with_limit(&query, &bounds, &mut draw, 64);
+        grid.query(&query, &bounds, &mut exact);
+        assert_eq!(draw, (0..4096).step_by(64).collect::<Vec<_>>());
+        assert_eq!(exact.len(), bounds.len());
     }
 
     #[test]

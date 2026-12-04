@@ -148,6 +148,9 @@ impl RenderCache {
             .filter(|bounds| is_finite(bounds))
             .fold(EMPTY_BOUNDS, |acc, bounds| union(acc, *bounds));
         let representatives = |scale| {
+            if graph.nodes.len() < OVERVIEW_MIN_NODES {
+                return (Vec::new(), Vec::new());
+            }
             rayon::join(
                 || overview_node_representatives(layout, &node_bounds, world_bounds, scale),
                 || overview_edge_representatives(&edge_bounds, world_bounds, scale),
@@ -290,7 +293,12 @@ impl RenderCache {
     }
 
     fn query_nodes(&self, view: &Bounds, out: &mut Vec<u32>) {
-        self.node_grid.query(view, &self.node_bounds, out);
+        self.query_nodes_for_drawing(view, out, usize::MAX);
+    }
+
+    fn query_nodes_for_drawing(&self, view: &Bounds, out: &mut Vec<u32>, cell_limit: usize) {
+        self.node_grid
+            .query_with_limit(view, &self.node_bounds, out, cell_limit);
         if !self.moved_nodes.is_empty() {
             out.retain(|&node| !self.node_moved[node as usize]);
             out.extend(
@@ -301,8 +309,9 @@ impl RenderCache {
         }
     }
 
-    fn query_edges(&self, view: &Bounds, out: &mut Vec<u32>) {
-        self.edge_grid.query(view, &self.edge_bounds, out);
+    fn query_edges(&self, view: &Bounds, out: &mut Vec<u32>, cell_limit: usize) {
+        self.edge_grid
+            .query_with_limit(view, &self.edge_bounds, out, cell_limit);
         if !self.moved_edges.is_empty() {
             out.retain(|&edge| !self.edge_moved[edge as usize]);
             out.extend(
@@ -397,6 +406,12 @@ fn overview_edge_representatives(bounds: &[Bounds], world: Bounds, scale: usize)
 /// The near overview's representative grids are this many times finer than
 /// the fitted overview's, and serve views up to that much closer.
 const NEAR_OVERVIEW_SCALE: usize = 4;
+const OVERVIEW_MIN_NODES: usize = 100_000;
+/// Limit work when many pieces of a very large graph occupy a single
+/// index cell. Geometry with its own cell keeps its full detail.
+const DENSE_INDEX_THRESHOLD: usize = 2_000_000;
+const DRAW_ITEMS_PER_CELL: usize = 256;
+const DIRECT_HIGHLIGHT_LIMIT: usize = 4_096;
 
 /// Node and link representatives to draw instead of every visible item, for
 /// large graphs seen from far enough out.
@@ -409,7 +424,7 @@ fn overview_representatives(
     let w = cache.world_bounds;
     let fit_zoom = (viewport.width() * 0.85 / (w[2] - w[0]).max(1.0))
         .min(viewport.height() * 0.85 / (w[3] - w[1]).max(1.0));
-    if node_count < 100_000 {
+    if node_count < OVERVIEW_MIN_NODES {
         None
     } else if zoom <= fit_zoom * 1.05 {
         Some((&cache.overview_nodes, &cache.overview_edges))
@@ -426,17 +441,21 @@ struct DotCells {
     top: i32,
     width: usize,
     height: usize,
+    cell: f32,
     occupied: Vec<u8>,
 }
 
 impl DotCells {
     fn new(viewport: Rect) -> Self {
-        const CELL: f32 = 3.0;
+        Self::with_cell_size(viewport, 3.0)
+    }
+
+    fn with_cell_size(viewport: Rect, cell: f32) -> Self {
         const MARGIN: f32 = 45.0; // larger than the maximum dot radius
-        let left = ((viewport.left() - MARGIN) / CELL).floor() as i32;
-        let top = ((viewport.top() - MARGIN) / CELL).floor() as i32;
-        let right = ((viewport.right() + MARGIN) / CELL).floor() as i32;
-        let bottom = ((viewport.bottom() + MARGIN) / CELL).floor() as i32;
+        let left = ((viewport.left() - MARGIN) / cell).floor() as i32;
+        let top = ((viewport.top() - MARGIN) / cell).floor() as i32;
+        let right = ((viewport.right() + MARGIN) / cell).floor() as i32;
+        let bottom = ((viewport.bottom() + MARGIN) / cell).floor() as i32;
         let width = (right - left + 1).max(0) as usize;
         let height = (bottom - top + 1).max(0) as usize;
         Self {
@@ -444,6 +463,7 @@ impl DotCells {
             top,
             width,
             height,
+            cell,
             occupied: vec![0; width.saturating_mul(height)],
         }
     }
@@ -455,8 +475,8 @@ impl DotCells {
     /// Mark `bits` in the cell under `point`; false if any was already set
     /// or the point lies outside the map.
     fn insert_bits(&mut self, point: Pos2, bits: u8) -> bool {
-        let x = (point.x / 3.0).floor() as i32 - self.left;
-        let y = (point.y / 3.0).floor() as i32 - self.top;
+        let x = (point.x / self.cell).floor() as i32 - self.left;
+        let y = (point.y / self.cell).floor() as i32 - self.top;
         if x < 0 || y < 0 || x >= self.width as i32 || y >= self.height as i32 {
             return false;
         }
@@ -616,16 +636,35 @@ fn collect_nodes(
                     .iter()
                     .filter(|&&node| intersects(&cache.node_bounds[node as usize], view)),
             );
-            out.extend(selection.nodes.iter().map(|&node| node as u32));
+            if count < DENSE_INDEX_THRESHOLD || selection.nodes.len() <= DIRECT_HIGHLIGHT_LIMIT {
+                out.extend(selection.nodes.iter().map(|&node| node as u32));
+            }
             out.extend_from_slice(&cache.moved_nodes);
             out.retain(|&node| (node as usize) < count);
             out.sort_unstable();
             out.dedup();
         }
         (Some(cache), None) => {
-            cache.query_nodes(view, out);
+            let limit = if count >= DENSE_INDEX_THRESHOLD {
+                DRAW_ITEMS_PER_CELL
+            } else {
+                usize::MAX
+            };
+            cache.query_nodes_for_drawing(view, out, limit);
+            let direct_highlights = limit != usize::MAX
+                && !selection.nodes.is_empty()
+                && selection.nodes.len() <= DIRECT_HIGHLIGHT_LIMIT;
+            if direct_highlights {
+                out.extend(selection.nodes.iter().filter_map(|&node| {
+                    (node < count && intersects(&cache.node_bounds[node], view))
+                        .then_some(node as u32)
+                }));
+            }
             out.retain(|&node| (node as usize) < count);
             sort_ids(out);
+            if direct_highlights {
+                out.dedup();
+            }
         }
         (None, _) => out.extend(
             (0..count)
@@ -666,7 +705,13 @@ fn collect_edges(
             out.dedup();
         }
         (Some(cache), None) => {
-            cache.query_edges(view, out);
+            let limit = if graph.edges.len() >= DENSE_INDEX_THRESHOLD && selection.edges.is_empty()
+            {
+                DRAW_ITEMS_PER_CELL
+            } else {
+                usize::MAX
+            };
+            cache.query_edges(view, out, limit);
             sort_ids(out);
         }
         (None, _) => out.extend(
@@ -692,6 +737,52 @@ fn sort_ids(ids: &mut [u32]) {
 /// Links shorter than this (screen points) are drawn once per occupancy cell
 /// and direction: in dense views they pile up under the segments.
 const SHORT_LINK: f32 = 4.0;
+
+/// At extreme screen densities, limit the number of overlapping ribbons and
+/// links sent to the GPU. The threshold scales with the viewport area.
+fn dense_view(viewport: Rect, candidates: usize) -> bool {
+    candidates > (viewport.area() / 16.0).max(25_000.0) as usize
+}
+
+fn direction_bit(delta: Vec2) -> u8 {
+    let x = delta.x.abs();
+    let y = delta.y.abs();
+    if x > y * 2.0 {
+        1
+    } else if y > x * 2.0 {
+        2
+    } else if delta.x.is_sign_positive() == delta.y.is_sign_positive() {
+        4
+    } else {
+        8
+    }
+}
+
+/// Return the midpoint of the portion of a link inside the drawing region.
+/// A link's box can overlap the viewport even when the link itself misses it.
+fn visible_link_midpoint(a: Pos2, b: Pos2, region: Rect) -> Option<Pos2> {
+    let delta = b - a;
+    let (mut enter, mut exit) = (0.0_f32, 1.0_f32);
+    for (start, step, min, max) in [
+        (a.x, delta.x, region.min.x, region.max.x),
+        (a.y, delta.y, region.min.y, region.max.y),
+    ] {
+        if step == 0.0 {
+            if start < min || start > max {
+                return None;
+            }
+        } else {
+            let first = (min - start) / step;
+            let last = (max - start) / step;
+            enter = enter.max(first.min(last));
+            exit = exit.min(first.max(last));
+            if enter > exit {
+                return None;
+            }
+        }
+    }
+    Some(a + delta * ((enter + exit) * 0.5))
+}
 
 fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     let channel = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
@@ -749,7 +840,9 @@ pub(crate) fn draw_graph_frame(
     let mut ids = Vec::new();
 
     // --- Links (under segments) ---
-    if lod > params.edge_visible_min_zoom {
+    if lod > params.edge_visible_min_zoom
+        && (params.edge_opacity > 0.0 || !selection.edges.is_empty())
+    {
         collect_edges(
             cache,
             graph,
@@ -768,6 +861,9 @@ pub(crate) fn draw_graph_frame(
         // overlapping short links before their endpoints are looked up.
         let prefilter = cache.filter(|_| selection.edges.is_empty());
         let mut short_links = DotCells::new(viewport);
+        let dense = cache.is_some() && overview.is_none() && dense_view(viewport, ids.len());
+        let mut dense_links = dense.then(|| DotCells::with_cell_size(viewport, 8.0));
+        let link_region = viewport.expand(width + 4.0);
         for &index in &ids {
             if let Some(cache) = prefilter {
                 let b = cache.edge_bounds[index as usize];
@@ -799,8 +895,22 @@ pub(crate) fn draw_graph_frame(
             let (a, b) = (to_screen(a), to_screen(b));
             let is_selected =
                 !selection.edges.is_empty() && selection.edges.contains(&(edge.from, edge.to));
-            if !is_selected && a.distance_sq(b) < 1.0 {
+            if !is_selected && (alpha == 0.0 || a.distance_sq(b) < 1.0) {
                 continue;
+            }
+            if let Some(cells) = &mut dense_links {
+                let Some(midpoint) = visible_link_midpoint(a, b, link_region) else {
+                    continue;
+                };
+                let direction = direction_bit(b - a);
+                let layer = if is_selected {
+                    direction << 4
+                } else {
+                    direction
+                };
+                if !cells.insert_bits(midpoint, layer) {
+                    continue;
+                }
             }
             let (mesh, width, color) = if is_selected {
                 (&mut selected_links, width + 1.5, params.selection_color)
@@ -831,6 +941,11 @@ pub(crate) fn draw_graph_frame(
         overview.map(|(nodes, _)| nodes),
         &mut ids,
     );
+    if let Some(node) = frame.hovered
+        && let Err(index) = ids.binary_search(&(node as u32))
+    {
+        ids.insert(index, node as u32);
+    }
     // Like road casings on a map: every rim is drawn before any fill, so
     // touching or overlapping segments merge into one outlined band instead
     // of leaving rim slivers ("whiskers") at each junction. Selected and
@@ -840,6 +955,10 @@ pub(crate) fn draw_graph_frame(
     let mut top_rim = MeshBuilder::new(feather);
     let mut top = MeshBuilder::new(feather);
     let mut occupied_dots = DotCells::new(viewport);
+    let mut dense_nodes =
+        (cache.is_some() && overview.is_none() && dense_view(viewport, ids.len()))
+            .then(|| DotCells::with_cell_size(viewport, 8.0));
+    let drawing_area = viewport.expand(half_h + 4.0);
     let mut screen = Vec::new();
     let mut smooth = Vec::new();
     let mut body = Vec::new();
@@ -854,11 +973,25 @@ pub(crate) fn draw_graph_frame(
             to_screen([bounds[0], bounds[1]]),
             to_screen([bounds[2], bounds[3]]),
         );
-        if !viewport.intersects(Rect::from_min_max(screen_min, screen_max).expand(half_h + 4.0)) {
+        let screen_bounds = Rect::from_min_max(screen_min, screen_max);
+        if !screen_bounds.intersects(drawing_area) {
             continue;
         }
         let is_selected = has_selection && selection.nodes.contains(&ni);
         let is_hovered = frame.hovered == Some(ni);
+        if let Some(cells) = &mut dense_nodes {
+            let at = screen_bounds.intersect(drawing_area).center();
+            let direction =
+                direction_bit(to_screen(points[points.len() - 1]) - to_screen(points[0]));
+            let layer = if is_selected {
+                direction << 4
+            } else {
+                direction
+            };
+            if !is_hovered && !cells.insert_bits(at, layer) {
+                continue;
+            }
+        }
         let extent = (screen_max.x - screen_min.x).max(screen_max.y - screen_min.y);
         let as_dot = points.len() == 1 || extent < 3.0;
         // Most dots of a dense view land on an occupied cell: skip them
@@ -918,7 +1051,10 @@ pub(crate) fn draw_graph_frame(
             mesh.dot(screen[0], half_h, fill);
             continue;
         }
-        let polyline: &[Pos2] = if screen.len() >= 3 && total / (screen.len() - 1) as f32 > 12.0 {
+        let polyline: &[Pos2] = if (dense_nodes.is_none() || is_hovered)
+            && screen.len() >= 3
+            && total / (screen.len() - 1) as f32 > 12.0
+        {
             smooth.clear();
             smooth_into(&screen, 6.0, &mut smooth);
             &smooth
@@ -1576,7 +1712,6 @@ pub fn hit_test_node_cached(
     ];
     let mut candidates = Vec::new();
     cache.query_nodes(&query, &mut candidates);
-    candidates.sort_unstable();
     let mut best: Option<(usize, f32)> = None;
     for &ni in &candidates {
         let ni = ni as usize;
@@ -1584,7 +1719,9 @@ pub fn hit_test_node_cached(
             continue;
         }
         let distance = node_distance(layout.pts(ni), screen, to_screen);
-        if distance <= tolerance && best.is_none_or(|(_, d)| distance < d) {
+        if distance <= tolerance
+            && best.is_none_or(|(node, d)| distance < d || (distance == d && ni < node))
+        {
             best = Some((ni, distance));
         }
     }
@@ -1738,6 +1875,49 @@ mod tests {
         assert_eq!(opaque(meshes[0]), [rim(fill)].into_iter().collect());
         assert!(opaque(meshes[1]).contains(&fill));
         assert!(!opaque(meshes[1]).contains(&rim(fill)));
+    }
+
+    #[test]
+    fn dense_canvas_bounds_mesh_size_for_overlapping_ribbons_and_links() {
+        let mut graph = graph(25_002, 40.0);
+        for from in (0..graph.nodes.len()).step_by(2) {
+            let edge = EdgeInfo {
+                from,
+                from_strand: Strand::Forward,
+                to: from + 1,
+                to_strand: Strand::Forward,
+                kind: EdgeKind::Link,
+            };
+            graph.edges.extend([edge; 3]);
+        }
+        let mut layout = Layout::new_with_graph(&graph);
+        for node in 0..graph.nodes.len() {
+            let x = if node % 2 == 0 { -70.0 } else { 30.0 };
+            let start = layout.node_pts_start[node];
+            let count = layout.node_pts_count[node];
+            for (index, point) in layout.positions[start..start + count]
+                .iter_mut()
+                .enumerate()
+            {
+                *point = [x + 40.0 * index as f32 / (count - 1) as f32, 0.0];
+            }
+        }
+        let cache = RenderCache::new(&graph, &layout);
+        let output = paint_with_cache(&graph, &layout, 1.0, Some(&cache));
+        let mesh_sizes: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Mesh(mesh) => Some(mesh.vertices.len()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            mesh_sizes.len(),
+            3,
+            "links, segment rims, and segment fills"
+        );
+        assert!(mesh_sizes.iter().all(|&count| count > 0 && count < 1_000));
     }
 
     #[test]

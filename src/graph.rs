@@ -3,7 +3,6 @@
 //! We deliberately avoid petgraph for the hot rendering path because we need
 //! very cheap adjacency queries on potentially millions of nodes/edges.
 
-use ahash::AHashSet;
 use std::sync::Arc;
 
 use crate::filter::{ComponentSort, ComponentSortOrder, ComponentTopology, FilterParams};
@@ -163,17 +162,7 @@ impl ViewGraph {
             .iter()
             .map(|segment| filter.accepts(segment))
             .collect();
-        let (component_retained, component_ranks) = component_selection(gfa, filter, &candidate);
-
-        // Apply segment predicates first, then component-level predicates to
-        // the induced graph. This makes topology and component size describe
-        // exactly what will be displayed.
-        let mut segment_order: Vec<usize> = (0..gfa.segments.len())
-            .filter(|&i| candidate[i] && component_retained[i])
-            .collect();
-        // Components are contiguous and ordered here. The layout keeps this
-        // order when it packs them, so rank zero is displayed at the top-left.
-        segment_order.sort_unstable_by_key(|&i| (component_ranks[i], i));
+        let (segment_order, components) = select_components(gfa, filter, &candidate);
         let nodes: Vec<NodeInfo> = segment_order
             .into_iter()
             .map(|i| {
@@ -226,8 +215,6 @@ impl ViewGraph {
                 },
             })
         }));
-
-        let components = build_component_summaries(&nodes, &edges);
 
         Self {
             nodes,
@@ -289,97 +276,13 @@ impl ViewGraph {
     }
 }
 
-fn build_component_summaries(nodes: &[NodeInfo], edges: &[EdgeInfo]) -> Vec<ComponentSummary> {
-    let n = nodes.len();
-    let mut adjacency = vec![Vec::new(); n];
-    let mut endpoint_degree = vec![0u8; n.saturating_mul(2)];
-    let mut endpoint_links = AHashSet::default();
-    for edge in edges {
-        if edge.from >= n || edge.to >= n {
-            continue;
-        }
-        adjacency[edge.from].push(edge.to);
-        adjacency[edge.to].push(edge.from);
-        let from = 2 * edge.from + usize::from(matches!(edge.from_strand, Strand::Forward));
-        let to = 2 * edge.to + usize::from(matches!(edge.to_strand, Strand::Reverse));
-        let unique = if from <= to { (from, to) } else { (to, from) };
-        if endpoint_links.insert(unique) {
-            endpoint_degree[from] = endpoint_degree[from].saturating_add(1);
-            if from != to {
-                endpoint_degree[to] = endpoint_degree[to].saturating_add(1);
-            }
-        }
-    }
-
-    let mut visited = vec![false; n];
-    let mut components = Vec::new();
-    for start in 0..n {
-        if visited[start] {
-            continue;
-        }
-        let mut stack = vec![start];
-        let mut component = Vec::new();
-        while let Some(node) = stack.pop() {
-            if visited[node] {
-                continue;
-            }
-            visited[node] = true;
-            component.push(node);
-            for &neighbor in &adjacency[node] {
-                if !visited[neighbor] {
-                    stack.push(neighbor);
-                }
-            }
-        }
-
-        let mut total_length = 0usize;
-        let mut depth_sum = 0.0;
-        let mut depth_count = 0usize;
-        let mut total_read_count = 0u64;
-        let mut read_count_seen = false;
-        let mut all_degree_one = true;
-        let mut no_branches = true;
-        let mut open_ends = 0usize;
-        for &node in &component {
-            let info = &nodes[node];
-            total_length = total_length.saturating_add(info.length);
-            if let Some(depth) = info.depth.filter(|depth| depth.is_finite()) {
-                depth_sum += depth;
-                depth_count += 1;
-            }
-            if let Some(read_count) = info.read_count {
-                total_read_count = total_read_count.saturating_add(read_count);
-                read_count_seen = true;
-            }
-            for degree in [endpoint_degree[2 * node], endpoint_degree[2 * node + 1]] {
-                all_degree_one &= degree == 1;
-                no_branches &= degree <= 1;
-                open_ends += usize::from(degree == 0);
-            }
-        }
-        let kind = if all_degree_one {
-            ComponentKind::Circular
-        } else if no_branches && open_ends == 2 {
-            ComponentKind::Linear
-        } else {
-            ComponentKind::Branched
-        };
-        components.push(ComponentSummary {
-            nodes: component,
-            kind,
-            total_length,
-            mean_depth: (depth_count > 0).then(|| depth_sum / depth_count as f64),
-            total_read_count: read_count_seen.then_some(total_read_count),
-        });
-    }
-    components
-}
-
-fn component_selection(
+/// Filter the induced graph, then place segments in component rank and original
+/// segment order. The same pass supplies the component metadata for the table.
+fn select_components(
     gfa: &GfaGraph,
     filter: &FilterParams,
     candidate: &[bool],
-) -> (Vec<bool>, Vec<usize>) {
+) -> (Vec<usize>, Vec<ComponentSummary>) {
     let n = gfa.segments.len();
     let mut dsu = DisjointSet::new(n);
     for link in &gfa.links {
@@ -398,6 +301,7 @@ fn component_selection(
     let mut depth_sums = vec![0.0f64; n];
     let mut depth_counts = vec![0usize; n];
     let mut total_read_counts = vec![0u128; n];
+    let mut has_reads = vec![false; n];
     for (segment, &present) in candidate.iter().enumerate() {
         if present {
             let root = dsu.find(segment);
@@ -412,14 +316,23 @@ fn component_selection(
             }
             if let Some(read_count) = gfa.segments[segment].read_count {
                 total_read_counts[root] += read_count as u128;
+                has_reads[root] = true;
             }
         }
     }
 
-    // Count unique links incident on each oriented segment endpoint. Reciprocal
-    // duplicate GFA links must not turn a simple path or ring into a branch.
-    let mut endpoint_degree = vec![0u8; n.saturating_mul(2)];
-    let mut endpoint_links = AHashSet::default();
+    // Topology only distinguishes zero, one, and multiple distinct mates
+    // per oriented end. Keep the first mate until a different one turns up.
+    const OPEN: usize = usize::MAX;
+    const BRANCH: usize = usize::MAX - 1;
+    let mut endpoint_mate = vec![OPEN; n.saturating_mul(2)];
+    let note_mate = |slot: &mut usize, mate| {
+        if *slot == OPEN {
+            *slot = mate;
+        } else if *slot != mate {
+            *slot = BRANCH;
+        }
+    };
     for (from_segment, from_strand, to_segment, to_strand) in gfa
         .links
         .iter()
@@ -435,13 +348,8 @@ fn component_selection(
         }
         let from = 2 * from_segment + usize::from(matches!(from_strand, Strand::Forward));
         let to = 2 * to_segment + usize::from(matches!(to_strand, Strand::Reverse));
-        let edge = if from <= to { (from, to) } else { (to, from) };
-        if endpoint_links.insert(edge) {
-            endpoint_degree[from] = endpoint_degree[from].saturating_add(1);
-            if from != to {
-                endpoint_degree[to] = endpoint_degree[to].saturating_add(1);
-            }
-        }
+        note_mate(&mut endpoint_mate[from], to);
+        note_mate(&mut endpoint_mate[to], from);
     }
 
     let mut all_degree_one = vec![true; n];
@@ -452,21 +360,29 @@ fn component_selection(
             continue;
         }
         let root = dsu.find(segment);
-        for degree in [
-            endpoint_degree[2 * segment],
-            endpoint_degree[2 * segment + 1],
-        ] {
-            all_degree_one[root] &= degree == 1;
-            no_branches[root] &= degree <= 1;
-            open_ends[root] += usize::from(degree == 0);
+        for &mate in &endpoint_mate[2 * segment..2 * segment + 2] {
+            all_degree_one[root] &= mate != OPEN && mate != BRANCH;
+            no_branches[root] &= mate != BRANCH;
+            open_ends[root] += usize::from(mate == OPEN);
         }
     }
+    drop(endpoint_mate);
+    let kind = |root: usize| {
+        if all_degree_one[root] {
+            ComponentKind::Circular
+        } else if no_branches[root] && open_ends[root] == 2 {
+            ComponentKind::Linear
+        } else {
+            ComponentKind::Branched
+        }
+    };
 
     let mut roots: Vec<usize> = sizes
         .iter()
         .enumerate()
         .filter(|&(root, &size)| {
-            if size < filter.min_component_segments
+            if size == 0
+                || size < filter.min_component_segments
                 || filter
                     .max_component_segments
                     .is_some_and(|maximum| size > maximum)
@@ -475,11 +391,9 @@ fn component_selection(
             }
             match filter.component_topology {
                 ComponentTopology::All => true,
-                ComponentTopology::Circular => all_degree_one[root],
-                ComponentTopology::Linear => no_branches[root] && open_ends[root] == 2,
-                ComponentTopology::Branched => {
-                    !all_degree_one[root] && !(no_branches[root] && open_ends[root] == 2)
-                }
+                ComponentTopology::Circular => kind(root) == ComponentKind::Circular,
+                ComponentTopology::Linear => kind(root) == ComponentKind::Linear,
+                ComponentTopology::Branched => kind(root) == ComponentKind::Branched,
             }
         })
         .map(|(root, _)| root)
@@ -510,19 +424,36 @@ fn component_selection(
         roots.truncate(filter.top_components);
     }
 
-    let mut retained_roots = vec![false; n];
-    let mut root_ranks = vec![usize::MAX; n];
-    for (rank, root) in roots.into_iter().enumerate() {
-        retained_roots[root] = true;
-        root_ranks[root] = rank;
+    let mut cursor = vec![usize::MAX; n];
+    let mut offset = 0;
+    let components = roots
+        .into_iter()
+        .map(|root| {
+            let start = offset;
+            cursor[root] = start;
+            offset += sizes[root];
+            ComponentSummary {
+                nodes: (start..offset).collect(),
+                kind: kind(root),
+                total_length: total_lengths[root].min(usize::MAX as u128) as usize,
+                mean_depth: (depth_counts[root] > 0)
+                    .then(|| depth_sums[root] / depth_counts[root] as f64),
+                total_read_count: has_reads[root]
+                    .then(|| total_read_counts[root].min(u64::MAX as u128) as u64),
+            }
+        })
+        .collect();
+    let mut segment_order = vec![0; offset];
+    for (segment, &present) in candidate.iter().enumerate() {
+        if present {
+            let next = &mut cursor[dsu.find(segment)];
+            if *next != usize::MAX {
+                segment_order[*next] = segment;
+                *next += 1;
+            }
+        }
     }
-    let retained: Vec<bool> = (0..n)
-        .map(|segment| candidate[segment] && retained_roots[dsu.find(segment)])
-        .collect();
-    let component_ranks = (0..n)
-        .map(|segment| root_ranks[dsu.find(segment)])
-        .collect();
-    (retained, component_ranks)
+    (segment_order, components)
 }
 
 struct DisjointSet {

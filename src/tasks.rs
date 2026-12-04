@@ -6,6 +6,7 @@ use crate::{
     gfa::GfaGraph,
     graph::ViewGraph,
     layout::{Layout, LayoutBackend, LayoutCache, LayoutParams, LayoutRunner, ReuseReport},
+    render::RenderCache,
     session::Session,
 };
 use anyhow::{Result, ensure};
@@ -44,6 +45,7 @@ pub struct PreparedGraph {
     pub view: Arc<ViewGraph>,
     pub runner: Option<LayoutRunner>,
     pub snapshot: Layout,
+    pub render_cache: RenderCache,
     pub session: Option<Session>,
     /// Geometry to hand to the next rebuild (rebuilds only).
     pub layout_cache: Option<Arc<LayoutCache>>,
@@ -139,6 +141,9 @@ impl LoadJob {
                 snapshot.restore_positions(&session.positions)?;
             }
             check()?;
+            stage.store(6, Ordering::Relaxed);
+            let render_cache = RenderCache::new(&view, &snapshot);
+            check()?;
             let runner = (!snapshot.converged).then(|| {
                 LayoutRunner::from_layout(
                     view.clone(),
@@ -155,6 +160,7 @@ impl LoadJob {
                 view,
                 runner,
                 snapshot,
+                render_cache,
                 session,
                 layout_cache,
                 reuse,
@@ -190,7 +196,8 @@ impl LoadJob {
             2 => "Filtering and finding components…",
             3 => "Computing layout and packing components…",
             4 => "Verifying saved session…",
-            _ => "Reusing positions and laying out changed components…",
+            5 => "Reusing positions and laying out changed components…",
+            _ => "Indexing the canvas…",
         }
     }
 }

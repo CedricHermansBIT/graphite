@@ -164,6 +164,7 @@ impl GfaApp {
                     view,
                     runner,
                     snapshot,
+                    render_cache,
                     session,
                     layout_cache,
                     reuse,
@@ -208,6 +209,7 @@ impl GfaApp {
                         }
                     }
                     drop(previous);
+                    self.core.render_cache = Some(render_cache);
                     if let Some(session) = &session {
                         self.core.restore_session_ui(session);
                         configure_style(ctx, self.core.display.theme);

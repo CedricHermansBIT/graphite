@@ -642,7 +642,11 @@ fn solve_multilevel(
     // Large graphs already receive fewer normal iterations. Limit the costly
     // full-resolution post phase too, while retaining the original ten
     // iterations for smaller graphs where they are inexpensive.
-    let post_iterations = if node_count > 50_000 { 5 } else { 10 };
+    let post_iterations = match node_count {
+        4_000_000.. => 2,
+        50_001.. => 5,
+        _ => 10,
+    };
     run_force_iterations_with_gpu(
         &levels[0],
         &mut positions,
