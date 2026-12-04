@@ -29,7 +29,7 @@ use rayon::prelude::*;
 use web_time::Instant;
 
 pub(crate) use colormap::{depth_color_on, length_color_on};
-use geometry::{MeshBuilder, smooth_into, split_arrow};
+use geometry::{MeshBuilder, clip_segment, smooth_into, split_arrow};
 pub(crate) use labels::{LabelPlacer, MAX_LABEL_CHARS, truncate_label};
 use overlay::{CONTAINMENT_COLOR, OverlayCache, PATH_COLOR, WALK_COLOR, step_points};
 use spatial::{Bounds, EMPTY_BOUNDS, LooseGrid, intersects, is_finite, union};
@@ -761,27 +761,8 @@ fn direction_bit(delta: Vec2) -> u8 {
 /// Return the midpoint of the portion of a link inside the drawing region.
 /// A link's box can overlap the viewport even when the link itself misses it.
 fn visible_link_midpoint(a: Pos2, b: Pos2, region: Rect) -> Option<Pos2> {
-    let delta = b - a;
-    let (mut enter, mut exit) = (0.0_f32, 1.0_f32);
-    for (start, step, min, max) in [
-        (a.x, delta.x, region.min.x, region.max.x),
-        (a.y, delta.y, region.min.y, region.max.y),
-    ] {
-        if step == 0.0 {
-            if start < min || start > max {
-                return None;
-            }
-        } else {
-            let first = (min - start) / step;
-            let last = (max - start) / step;
-            enter = enter.max(first.min(last));
-            exit = exit.min(first.max(last));
-            if enter > exit {
-                return None;
-            }
-        }
-    }
-    Some(a + delta * ((enter + exit) * 0.5))
+    let (enter, exit) = clip_segment(a, b, region)?;
+    Some(a + (b - a) * ((enter + exit) * 0.5))
 }
 
 fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
@@ -852,8 +833,8 @@ pub(crate) fn draw_graph_frame(
             overview.map(|(_, edges)| edges),
             &mut ids,
         );
-        let mut links = MeshBuilder::new(feather);
-        let mut selected_links = MeshBuilder::new(feather);
+        let mut links = MeshBuilder::new(feather, viewport);
+        let mut selected_links = MeshBuilder::new(feather, viewport);
         let width = params.link_width();
         let alpha = params.edge_opacity.clamp(0.0, 1.0) * if params.dim_base { 0.35 } else { 1.0 };
         let color = params.canvas_foreground.gamma_multiply(alpha);
@@ -865,6 +846,9 @@ pub(crate) fn draw_graph_frame(
         let mut dense_links = dense.then(|| DotCells::with_cell_size(viewport, 8.0));
         let link_region = viewport.expand(width + 4.0);
         for &index in &ids {
+            if selection.edges.is_empty() && links.remaining_vertices() < 8 {
+                break;
+            }
             if let Some(cache) = prefilter {
                 let b = cache.edge_bounds[index as usize];
                 let (dx, dy) = ((b[2] - b[0]) * lod, (b[3] - b[1]) * lod);
@@ -950,10 +934,10 @@ pub(crate) fn draw_graph_frame(
     // touching or overlapping segments merge into one outlined band instead
     // of leaving rim slivers ("whiskers") at each junction. Selected and
     // hovered segments get their own rim + fill layer on top.
-    let mut base_rim = MeshBuilder::new(feather);
-    let mut base = MeshBuilder::new(feather);
-    let mut top_rim = MeshBuilder::new(feather);
-    let mut top = MeshBuilder::new(feather);
+    let mut base_rim = MeshBuilder::new(feather, viewport);
+    let mut base = MeshBuilder::new(feather, viewport);
+    let mut top_rim = MeshBuilder::new(feather, viewport);
+    let mut top = MeshBuilder::new(feather, viewport);
     let mut occupied_dots = DotCells::new(viewport);
     let mut dense_nodes =
         (cache.is_some() && overview.is_none() && dense_view(viewport, ids.len()))
@@ -979,6 +963,9 @@ pub(crate) fn draw_graph_frame(
         }
         let is_selected = has_selection && selection.nodes.contains(&ni);
         let is_hovered = frame.hovered == Some(ni);
+        if !is_selected && !is_hovered && base.remaining_vertices() < 12 {
+            continue;
+        }
         if let Some(cells) = &mut dense_nodes {
             let at = screen_bounds.intersect(drawing_area).center();
             let direction =
@@ -1245,11 +1232,14 @@ pub fn draw_gfa_overlays(
     let to_screen = params.to_screen(viewport);
     let feather = 1.0 / painter.pixels_per_point().max(0.1);
     let view = params.view_bounds(viewport, 12.0);
-    let mut mesh = MeshBuilder::new(feather);
+    let mut mesh = MeshBuilder::new(feather, viewport);
 
     if show_containments {
         let color = CONTAINMENT_COLOR.gamma_multiply(0.85);
         for containment in &overlay.containments {
+            if mesh.remaining_vertices() < 8 {
+                break;
+            }
             let a = layout.point_at_fraction(containment.container as usize, containment.fraction);
             let b = overlay::entry(
                 layout,
@@ -1317,7 +1307,21 @@ fn draw_track(
     let mut step_points_buffer = Vec::new();
     let mut arrow_body = Vec::new();
     let flush = |mesh: &mut MeshBuilder, run: &mut Vec<Pos2>| {
-        if run.len() >= 2 {
+        let capacity = mesh.remaining_vertices().saturating_sub(4) / 4;
+        if run.len() >= 2 && capacity >= 2 {
+            if run.len() > capacity {
+                // Keep both ends of a long visible traversal under the
+                // same geometry budget as the rest of the canvas.
+                let end = *run.last().unwrap();
+                let stride = (run.len() - 1).div_ceil(capacity - 1);
+                let mut kept = 0;
+                for index in (0..run.len() - 1).step_by(stride) {
+                    run[kept] = run[index];
+                    kept += 1;
+                }
+                run.truncate(kept);
+                run.push(end);
+            }
             mesh.ribbon(run, width * 0.5, fill, true, true);
         }
         run.clear();

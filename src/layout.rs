@@ -38,6 +38,9 @@ const GRAPH_EDGE_RATIO: f32 = 5.0 / BANDAGE_NODE_SEGMENT_LENGTH;
 
 /// Maximum physics nodes per GFA segment (caps very long contigs).
 const MAX_PTS: usize = 64;
+/// Use a center particle for short segments in the largest components.
+const COMPACT_LAYOUT_MIN_SEGMENTS: usize = 4_000_000;
+const COMPACT_LAYOUT_MAX_SPACING: f32 = 4.0;
 #[cfg(target_arch = "wasm32")]
 const MAX_WEB_PHYSICS_POINTS: usize = 3_000_000;
 
@@ -897,6 +900,15 @@ pub struct ReuseReport {
     pub node_reused: Vec<bool>,
 }
 
+struct SolverSamples {
+    /// Inclusive ranges of solver particles in view-node order. A singleton
+    /// range is a center particle for a short segment.
+    endpoints: Vec<[u32; 2]>,
+    sample_count: usize,
+    edges: Vec<rust_layout::Edge>,
+    component_offsets: Option<Vec<usize>>,
+}
+
 impl ReuseReport {
     pub fn reused_any(&self) -> bool {
         self.reused_components > 0
@@ -1664,16 +1676,15 @@ impl Layout {
         self.topo.fixed[ci] || self.topo.linear[ci] || reused.get(ci).copied().unwrap_or(false)
     }
 
-    /// Reduced chain representation passed to the initial-layout solvers:
-    /// sampled physics points, their spans, and graph-link springs between
-    /// sampled endpoints. Returns `None` when nothing needs solving.
-    #[allow(clippy::type_complexity)]
+    /// Preprocess the view into the springs and particle ranges used by the
+    /// initial layout. Larger components can solve short segments as centers.
     fn solver_samples(
         &self,
         graph: &ViewGraph,
         cancel: &AtomicBool,
         reused: &[bool],
-    ) -> anyhow::Result<Option<(Vec<usize>, Vec<Range<usize>>, Vec<u32>, Vec<u32>, Vec<f32>)>> {
+        min_compact_segments: Option<usize>,
+    ) -> anyhow::Result<Option<SolverSamples>> {
         let topo = &*self.topo;
         let active: usize = (0..topo.component_count())
             .filter(|&ci| !topo.fixed[ci] && !reused.get(ci).copied().unwrap_or(false))
@@ -1683,121 +1694,211 @@ impl Layout {
         if active == 0 {
             return Ok(None);
         }
-        // Solve a reduced chain representation on large assemblies. Endpoints
-        // and lengths are retained; render/interaction points are interpolated.
         let max_samples = if active > 100_000 { 2 } else { MAX_PTS };
-        let mut indices = vec![NO_INDEX; self.positions.len()];
-        let mut samples = Vec::new();
-        let mut ranges = Vec::new();
-        let mut from = Vec::new();
-        let mut to = Vec::new();
-        let mut lengths = Vec::new();
+        let mut endpoints = vec![[NO_INDEX; 2]; self.num_nodes()];
+        let mut sample_count = 0;
+        let mut edges = Vec::new();
+        let mut component_offsets = Some(vec![0]);
+        let mut last_component = None;
+        let mut compact_segments = 0;
+        let compact_length = topo.physics_spacing * COMPACT_LAYOUT_MAX_SPACING;
 
-        for v in 0..self.num_nodes() {
+        for (v, endpoint) in endpoints.iter_mut().enumerate() {
             if v & 1023 == 0 {
                 check_cancel(cancel)?;
             }
-            if self.solver_skips(topo.node_component(v), reused) {
+            let component = topo.node_component(v);
+            if self.solver_skips(component, reused) {
                 continue;
             }
             let count = self.node_pts_count[v];
-            let sample_count = count.min(max_samples);
-            let start = samples.len();
-            for j in 0..sample_count {
-                let chain_index = j * (count - 1) / (sample_count - 1);
-                let pi = self.node_pts_start[v] + chain_index;
-                let index = samples.len();
-                indices[pi] = index as u32;
-                if j > 0 {
-                    let previous = samples[index - 1];
-                    from.push((index - 1) as u32);
-                    to.push(index as u32);
-                    lengths.push(
-                        graph.nodes[v].visual_len * (pi - previous) as f32 / (count - 1) as f32,
-                    );
+            let length = graph.nodes[v].visual_len;
+            let compact = length <= compact_length
+                && min_compact_segments
+                    .is_some_and(|minimum| topo.component_nodes(component).len() >= minimum);
+            let samples = if compact { 1 } else { count.min(max_samples) };
+            compact_segments += usize::from(compact);
+            let start = sample_count;
+            if let Some(last) = last_component
+                && last != component
+            {
+                if last > component {
+                    // Views constructed directly can interleave components.
+                    component_offsets = None;
+                } else if let Some(offsets) = &mut component_offsets {
+                    offsets.push(start);
                 }
-                samples.push(pi);
             }
-            ranges.push(start..samples.len());
+            last_component = Some(component);
+            for j in 1..samples {
+                let previous = (j - 1) * (count - 1) / (samples - 1);
+                let current = j * (count - 1) / (samples - 1);
+                edges.push(rust_layout::Edge {
+                    a: (start + j - 1) as u32,
+                    b: (start + j) as u32,
+                    desired: length * (current - previous) as f32 / (count - 1) as f32,
+                });
+            }
+            sample_count += samples;
+            *endpoint = [start as u32, (sample_count - 1) as u32];
+        }
+        if sample_count == 0 {
+            return Ok(None);
         }
 
-        // Graph-link springs, in edge order (identical to the former stored
-        // spring list filtered to SPRING_LINK).
-        let n = self.num_nodes();
+        // A center spring includes the distance through each compact segment
+        // from its center to the end attached to the GFA link.
         let graph_edge_desired = topo.physics_spacing * GRAPH_EDGE_RATIO;
-        for edge in &graph.edges {
-            let (u, v) = (edge.from, edge.to);
-            if u >= n || v >= n || topo.node_fixed(u) {
+        for (index, edge) in graph.edges.iter().enumerate() {
+            if index & 4095 == 0 {
+                check_cancel(cancel)?;
+            }
+            let (Some(&from), Some(&to)) = (endpoints.get(edge.from), endpoints.get(edge.to))
+            else {
+                continue;
+            };
+            let a = from[usize::from(edge.from_strand == Strand::Forward)];
+            let b = to[usize::from(edge.to_strand == Strand::Reverse)];
+            if a == NO_INDEX || b == NO_INDEX || a == b {
                 continue;
             }
-            let a_pi = edge_from_point(
-                &self.node_pts_start,
-                &self.node_pts_count,
-                u,
-                edge.from_strand,
-            );
-            let b_pi = edge_to_point(
-                &self.node_pts_start,
-                &self.node_pts_count,
-                v,
-                edge.to_strand,
-            );
-            let a = indices[a_pi];
-            let b = indices[b_pi];
-            if a == NO_INDEX || b == NO_INDEX {
-                // Linear, fixed and reused components are deliberately omitted
-                // from the generic solver. Their graph-link endpoints therefore
-                // have no sampled index here.
-                if self.solver_skips(topo.point_component(a_pi), reused)
-                    || self.solver_skips(topo.point_component(b_pi), reused)
+            let mut desired = link_desired(edge.kind, graph_edge_desired);
+            if from[0] == from[1] {
+                desired += graph.nodes[edge.from].visual_len * 0.5;
+            }
+            if to[0] == to[1] {
+                desired += graph.nodes[edge.to].visual_len * 0.5;
+            }
+            edges.push(rust_layout::Edge { a, b, desired });
+        }
+        if let Some(offsets) = &mut component_offsets {
+            offsets.push(sample_count);
+        }
+        log::debug!(
+            "Initial layout uses {sample_count} particles, {} springs and {compact_segments} compact segments",
+            edges.len(),
+        );
+        Ok(Some(SolverSamples {
+            endpoints,
+            sample_count,
+            edges,
+            component_offsets,
+        }))
+    }
+
+    /// Reconstruct display and drag geometry from the solver particles.
+    fn apply_samples(
+        &mut self,
+        graph: &ViewGraph,
+        endpoints: &[[u32; 2]],
+        output: &[Pos2],
+        cancel: &AtomicBool,
+    ) -> anyhow::Result<()> {
+        let mut axes = Vec::new();
+        if endpoints.iter().any(|&[a, b]| a != NO_INDEX && a == b) {
+            axes.resize(output.len(), [0.0; 2]);
+            for (index, edge) in graph.edges.iter().enumerate() {
+                if index & 4095 == 0 {
+                    check_cancel(cancel)?;
+                }
+                let (Some(&from), Some(&to)) = (endpoints.get(edge.from), endpoints.get(edge.to))
+                else {
+                    continue;
+                };
+                if from[0] == NO_INDEX
+                    || to[0] == NO_INDEX
+                    || (from[0] != from[1] && to[0] != to[1])
                 {
                     continue;
                 }
-                log::warn!("Layout skipped an unresolved sampled spring endpoint");
-                continue;
-            }
-            from.push(a);
-            to.push(b);
-            lengths.push(link_desired(edge.kind, graph_edge_desired));
-        }
-        if samples.is_empty() {
-            return Ok(None);
-        }
-        Ok(Some((samples, ranges, from, to, lengths)))
-    }
-
-    /// Interpolate solver output back onto every physics point.
-    fn apply_samples(&mut self, samples: &[usize], ranges: Vec<Range<usize>>, output: &[Pos2]) {
-        for range in ranges {
-            if range.len() == 1 {
-                self.positions[samples[range.start]] = output[range.start];
-                continue;
-            }
-            for i in range.start..range.end - 1 {
-                let a = samples[i];
-                let b = samples[i + 1];
-                let span = (b - a) as f32;
-                for (offset, position) in self.positions[a..=b].iter_mut().enumerate() {
-                    let t = offset as f32 / span;
-                    *position = [
-                        output[i][0] * (1.0 - t) + output[i + 1][0] * t,
-                        output[i][1] * (1.0 - t) + output[i + 1][1] * t,
-                    ];
+                let from_end = usize::from(edge.from_strand == Strand::Forward);
+                let to_end = usize::from(edge.to_strand == Strand::Reverse);
+                let a = from[from_end] as usize;
+                let b = to[to_end] as usize;
+                let delta = [output[b][0] - output[a][0], output[b][1] - output[a][1]];
+                let magnitude = delta[0].hypot(delta[1]);
+                if magnitude > 1e-4 {
+                    let unit = [delta[0] / magnitude, delta[1] / magnitude];
+                    if from[0] == from[1] {
+                        let sign = if from_end == 1 { 1.0 } else { -1.0 };
+                        axes[a][0] += sign * unit[0];
+                        axes[a][1] += sign * unit[1];
+                    }
+                    if to[0] == to[1] {
+                        let sign = if to_end == 1 { -1.0 } else { 1.0 };
+                        axes[b][0] += sign * unit[0];
+                        axes[b][1] += sign * unit[1];
+                    }
                 }
             }
         }
+
+        for (node, &[a, b]) in endpoints.iter().enumerate() {
+            if node & 1023 == 0 {
+                check_cancel(cancel)?;
+            }
+            if a == NO_INDEX {
+                continue;
+            }
+            let (first, last) = (a as usize, b as usize);
+            let start = self.node_pts_start[node];
+            let count = self.node_pts_count[node];
+            let positions = &mut self.positions[start..start + count];
+            if first == last {
+                let center = output[first];
+                let axis = axes[first];
+                let magnitude = axis[0].hypot(axis[1]);
+                let half = graph.nodes[node].visual_len * 0.5;
+                let offset = if magnitude > 1e-4 {
+                    [axis[0] / magnitude * half, axis[1] / magnitude * half]
+                } else {
+                    [half, 0.0]
+                };
+                for (i, point) in positions.iter_mut().enumerate() {
+                    let t = 2.0 * i as f32 / (count - 1) as f32 - 1.0;
+                    *point = [center[0] + t * offset[0], center[1] + t * offset[1]];
+                }
+            } else {
+                let spans = last - first;
+                for i in first..last {
+                    let lo = (i - first) * (count - 1) / spans;
+                    let hi = (i + 1 - first) * (count - 1) / spans;
+                    for (offset, point) in positions[lo..=hi].iter_mut().enumerate() {
+                        let t = offset as f32 / (hi - lo) as f32;
+                        *point = [
+                            output[i][0] * (1.0 - t) + output[i + 1][0] * t,
+                            output[i][1] * (1.0 - t) + output[i + 1][1] * t,
+                        ];
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Use Bandage's bundled OGDF FMMM implementation on connected, non-ring
     /// polylines. Isolated contigs and explicit circles need no force solve.
     #[cfg(feature = "ogdf")]
     fn seed_with_bandage(&mut self, graph: &ViewGraph, reused: &[bool]) -> bool {
-        let Ok(Some((samples, ranges, from, to, lengths))) =
-            self.solver_samples(graph, &AtomicBool::new(false), reused)
+        let cancel = AtomicBool::new(false);
+        let Ok(Some(SolverSamples {
+            endpoints,
+            sample_count,
+            edges,
+            ..
+        })) = self.solver_samples(graph, &cancel, reused, None)
         else {
             return true;
         };
-        let mut output = vec![[0.0_f32; 2]; samples.len()];
+        let mut output = vec![[0.0_f32; 2]; sample_count];
+        let mut from = Vec::with_capacity(edges.len());
+        let mut to = Vec::with_capacity(edges.len());
+        let mut lengths = Vec::with_capacity(edges.len());
+        for edge in edges {
+            from.push(edge.a);
+            to.push(edge.b);
+            lengths.push(edge.desired);
+        }
         // SAFETY: buffers have the declared lengths, endpoint indices refer to
         // output, and the C++ boundary catches exceptions and retains no pointers.
         let status = unsafe {
@@ -1814,12 +1915,11 @@ impl Layout {
             log::warn!("Bandage FMMM initialization failed ({status}); using fallback placement");
             return false;
         }
-        self.apply_samples(&samples, ranges, &output);
-        true
+        self.apply_samples(graph, &endpoints, &output, &cancel)
+            .is_ok()
     }
 
-    /// Use Graphite's Rust multilevel Barnes-Hut backend on the same reduced
-    /// representation passed to Bandage/OGDF.
+    /// Use Graphite's Rust multilevel Barnes-Hut backend.
     fn seed_with_rust(
         &mut self,
         graph: &ViewGraph,
@@ -1848,19 +1948,19 @@ impl Layout {
         reused: &[bool],
     ) -> anyhow::Result<bool> {
         check_cancel(cancel)?;
-        let Some((samples, ranges, from, to, lengths)) =
-            self.solver_samples(graph, cancel, reused)?
+        let Some(SolverSamples {
+            endpoints,
+            sample_count,
+            edges,
+            component_offsets,
+        }) = self.solver_samples(graph, cancel, reused, Some(COMPACT_LAYOUT_MIN_SEGMENTS))?
         else {
             return Ok(true);
         };
-        let initial: Vec<Pos2> = samples.iter().map(|&pi| self.positions[pi]).collect();
-        let mut output = vec![[0.0_f32; 2]; samples.len()];
+        let mut output = vec![[0.0_f32; 2]; sample_count];
         if let Err(error) = rust_layout::initial_layout_cancellable_with_gpu(
-            output.len(),
-            &from,
-            &to,
-            &lengths,
-            &initial,
+            edges,
+            component_offsets.as_deref(),
             &mut output,
             cancel,
             gpu,
@@ -1872,8 +1972,7 @@ impl Layout {
             log::warn!("Rust initial layout failed ({error}); using fallback placement");
             return Ok(false);
         }
-        drop((initial, from, to, lengths));
-        self.apply_samples(&samples, ranges, &output);
+        self.apply_samples(graph, &endpoints, &output, cancel)?;
         check_cancel(cancel)?;
         Ok(true)
     }
@@ -3242,6 +3341,65 @@ impl Drop for LayoutRunner {
 mod tests {
     use super::*;
     use crate::graph::{EdgeInfo, NodeInfo};
+
+    #[test]
+    fn compact_solver_reconstructs_short_segments_at_their_original_length() {
+        use Strand::Forward as F;
+        let graph = graph(
+            &[1200.0, 60.0, 60.0, 60.0, 60.0, 60.0, 60.0, 60.0],
+            &[
+                (0, F, 1, F),
+                (1, F, 2, F),
+                (1, F, 3, F),
+                (2, F, 4, F),
+                (2, F, 5, F),
+                (5, F, 6, F),
+                (5, F, 7, F),
+            ],
+        );
+        let mut layout = Layout::new_with_graph(&graph);
+        let cancel = AtomicBool::new(false);
+        let ordinary = layout
+            .solver_samples(&graph, &cancel, &[], None)
+            .unwrap()
+            .unwrap();
+        let compact = layout
+            .solver_samples(&graph, &cancel, &[], Some(1))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            ordinary.sample_count - compact.sample_count,
+            7 * (layout.node_pts_count[1] - 1)
+        );
+        let [first, last] = compact.endpoints[0];
+        assert!(first < last);
+        let [middle, same] = compact.endpoints[1];
+        assert_eq!(middle, same);
+        let link = compact
+            .edges
+            .iter()
+            .find(|edge| edge.a == last && edge.b == middle)
+            .unwrap();
+        assert_eq!(
+            link.desired,
+            layout.topo.physics_spacing * GRAPH_EDGE_RATIO + 30.0
+        );
+
+        let mut output = vec![[0.0, 0.0]; compact.sample_count];
+        for i in first..=last {
+            output[i as usize][0] = -1250.0 + 1200.0 * (i - first) as f32 / (last - first) as f32;
+        }
+        for (i, &[node, _]) in compact.endpoints[2..].iter().enumerate() {
+            output[node as usize] = [100.0 + 60.0 * i as f32, 0.0];
+        }
+        layout
+            .apply_samples(&graph, &compact.endpoints, &output, &cancel)
+            .unwrap();
+        assert_eq!(layout.start(1), [-30.0, 0.0]);
+        assert_eq!(layout.end(1), [30.0, 0.0]);
+        assert_eq!(layout.start(0), [-1250.0, 0.0]);
+        assert_eq!(layout.end(0), [-50.0, 0.0]);
+    }
 
     fn graph(lengths: &[f32], links: &[(usize, Strand, usize, Strand)]) -> ViewGraph {
         ViewGraph {

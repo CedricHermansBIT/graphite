@@ -5,10 +5,15 @@
 //! feather (opaque inside, transparent outside) like egui's own tessellator.
 
 use egui::epaint::{Vertex, WHITE_UV};
-use egui::{Color32, Mesh, Pos2, Vec2, vec2};
+use egui::{Color32, Mesh, Pos2, Rect, Vec2, vec2};
+
+/// egui uploads every graph layer into shared vertex and index buffers.
+/// Bound the geometry before allocating it, including in very dense views.
+pub(crate) const MAX_LAYER_VERTICES: usize = 128 * 1024;
 
 pub(crate) struct MeshBuilder {
     pub(crate) mesh: Mesh,
+    viewport: Rect,
     /// Width of the anti-aliasing ramp in points (one physical pixel).
     feather: f32,
 }
@@ -18,16 +23,46 @@ fn perpendicular(v: Vec2) -> Vec2 {
     vec2(-v.y, v.x)
 }
 
+/// Parametric interval of a line inside a screen rectangle.
+pub(crate) fn clip_segment(a: Pos2, b: Pos2, region: Rect) -> Option<(f32, f32)> {
+    let delta = b - a;
+    let (mut enter, mut exit) = (0.0_f32, 1.0_f32);
+    for (start, step, min, max) in [
+        (a.x, delta.x, region.min.x, region.max.x),
+        (a.y, delta.y, region.min.y, region.max.y),
+    ] {
+        if step == 0.0 {
+            if start < min || start > max {
+                return None;
+            }
+        } else {
+            let first = (min - start) / step;
+            let last = (max - start) / step;
+            enter = enter.max(first.min(last));
+            exit = exit.min(first.max(last));
+            if enter > exit {
+                return None;
+            }
+        }
+    }
+    Some((enter, exit))
+}
+
 impl MeshBuilder {
-    pub(crate) fn new(feather: f32) -> Self {
+    pub(crate) fn new(feather: f32, viewport: Rect) -> Self {
         Self {
             mesh: Mesh::default(),
+            viewport,
             feather: feather.max(0.05),
         }
     }
 
     pub(crate) fn is_empty(&self) -> bool {
         self.mesh.indices.is_empty()
+    }
+
+    pub(crate) fn remaining_vertices(&self) -> usize {
+        MAX_LAYER_VERTICES - self.mesh.vertices.len()
     }
 
     #[inline]
@@ -53,11 +88,19 @@ impl MeshBuilder {
 
     /// Straight anti-aliased line with butt ends.
     pub(crate) fn line(&mut self, a: Pos2, b: Pos2, width: f32, color: Color32) {
+        if self.remaining_vertices() < 8 {
+            return;
+        }
         let delta = b - a;
         let length = delta.length();
         if !length.is_finite() || length < 1e-3 {
             return;
         }
+        let Some((enter, exit)) = clip_segment(a, b, self.viewport.expand(width + self.feather))
+        else {
+            return;
+        };
+        let (a, b) = (a + delta * enter, a + delta * exit);
         let (width, color) = if width < self.feather {
             (self.feather, color.gamma_multiply(width / self.feather))
         } else {
@@ -98,13 +141,31 @@ impl MeshBuilder {
             return;
         }
         let direction = delta / length;
-        // Very long off-screen dashes are clipped by the caller; cap the count.
-        let period = (dash + gap).max(length / 4096.0);
-        let mut offset = 0.0;
-        while offset < length {
-            let end = (offset + dash).min(length);
-            self.line(a + direction * offset, a + direction * end, width, color);
-            offset += period;
+        let Some((enter, exit)) = clip_segment(a, b, self.viewport.expand(width + self.feather))
+        else {
+            return;
+        };
+        let first = f64::from(enter) * f64::from(length);
+        let last = f64::from(exit) * f64::from(length);
+        let period = f64::from(dash + gap).max((last - first) / 4096.0);
+        // Start near the visible part while keeping the dash phase anchored
+        // to the link. Work is proportional to the on-screen distance.
+        let initial_offset = (first / period).floor() * period;
+        for index in 0..=4096 {
+            let offset = initial_offset + f64::from(index) * period;
+            if offset >= last || self.remaining_vertices() < 8 {
+                break;
+            }
+            let end = (offset + f64::from(dash)).min(last);
+            let start = offset.max(first);
+            if start < end {
+                self.line(
+                    a + direction * start as f32,
+                    a + direction * end as f32,
+                    width,
+                    color,
+                );
+            }
         }
     }
 
@@ -122,6 +183,9 @@ impl MeshBuilder {
         } else {
             ((radius * 1.5).clamp(8.0, 32.0) as usize, 1.0, 0.0)
         };
+        if self.remaining_vertices() < 1 + sides * 2 {
+            return;
+        }
         let radius = radius * scale;
         let inner = (radius - self.feather * 0.5).max(0.0);
         let outer = radius + self.feather * 0.5;
@@ -153,7 +217,9 @@ impl MeshBuilder {
         cap_start: bool,
         cap_end: bool,
     ) -> Option<Vec2> {
-        if points.len() < 2 {
+        let caps = usize::from(cap_start) + usize::from(cap_end);
+        if points.len() < 2 || points.len() > self.remaining_vertices().saturating_sub(2 * caps) / 4
+        {
             return None;
         }
         let inner = (half_width - self.feather * 0.5).max(0.0);
@@ -237,6 +303,9 @@ impl MeshBuilder {
         tip: Pos2,
         color: Color32,
     ) {
+        if self.remaining_vertices() < 6 {
+            return;
+        }
         let axis = tip - base;
         let length = axis.length();
         if length < 1e-3 || !length.is_finite() {
@@ -333,6 +402,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dense_layer_stops_at_its_upload_budget() {
+        let viewport = Rect::from_min_max(Pos2::ZERO, Pos2::new(100.0, 100.0));
+        let mut builder = MeshBuilder::new(1.0, viewport);
+        for _ in 0..MAX_LAYER_VERTICES / 4 {
+            builder.line(
+                Pos2::new(0.0, 50.0),
+                Pos2::new(100.0, 50.0),
+                2.0,
+                Color32::WHITE,
+            );
+        }
+        assert_eq!(builder.mesh.vertices.len(), MAX_LAYER_VERTICES);
+        assert!(builder.mesh.is_valid());
+    }
+
+    #[test]
+    fn zoomed_dash_only_builds_the_part_inside_the_viewport() {
+        let viewport = Rect::from_min_max(Pos2::ZERO, Pos2::new(100.0, 100.0));
+        let mut builder = MeshBuilder::new(1.0, viewport);
+        builder.dashed_line(
+            Pos2::new(-1_000_000.0, 50.0),
+            Pos2::new(1_000_000.0, 50.0),
+            2.0,
+            Color32::WHITE,
+            4.0,
+            3.0,
+        );
+        assert!((80..=200).contains(&builder.mesh.vertices.len()));
+        assert!(builder.mesh.is_valid());
+        assert!(
+            builder
+                .mesh
+                .vertices
+                .iter()
+                .all(|v| (-4.0..=104.0).contains(&v.pos.x))
+        );
+    }
+
+    #[test]
     fn smoothing_keeps_control_points_and_bounds_step() {
         let points = [
             Pos2::new(0.0, 0.0),
@@ -363,7 +471,7 @@ mod tests {
 
     #[test]
     fn mesh_primitives_produce_valid_indices() {
-        let mut builder = MeshBuilder::new(1.0);
+        let mut builder = MeshBuilder::new(1.0, Rect::EVERYTHING);
         builder.line(Pos2::ZERO, Pos2::new(10.0, 3.0), 2.0, Color32::WHITE);
         builder.dot(Pos2::new(5.0, 5.0), 1.5, Color32::WHITE);
         builder.dot(Pos2::new(5.0, 5.0), 6.0, Color32::WHITE);

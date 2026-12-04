@@ -32,6 +32,10 @@
   index the desktop canvas off the UI thread, and draw fewer overlapping
   segments and links in dense views. The Rust solver uses fewer final
   refinement passes on its largest components.
+- The Rust layout solver reuses component groups from the assembly view.
+  The canvas limits mesh uploads and clips off-screen link geometry during zoom.
+- The Rust solver preprocesses very large components into a compact spring
+  graph and reconstructs strand-oriented segments after the solve.
 - The Move tool grabs on press, follows even small pointer movements, and
   keeps the displayed placement on release. It picks within 6 px of a
   segment, shows grab cursors, and pans when the press starts on empty canvas.

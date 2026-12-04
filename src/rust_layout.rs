@@ -36,10 +36,10 @@ const MIN_PAR_ITEMS: usize = 1024;
 // unique keys or are stable over input that is already in a fixed order.
 
 #[derive(Clone, Copy, Debug)]
-struct Edge {
-    a: u32,
-    b: u32,
-    desired: f32,
+pub(crate) struct Edge {
+    pub(crate) a: u32,
+    pub(crate) b: u32,
+    pub(crate) desired: f32,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -350,45 +350,35 @@ pub fn initial_layout_cancellable(
     output: &mut [Pos2],
     cancel: &AtomicBool,
 ) -> Result<(), &'static str> {
-    initial_layout_cancellable_with_gpu(
-        node_count,
-        from,
-        to,
-        lengths,
-        initial_positions,
-        output,
-        cancel,
-        None,
-    )
+    if node_count != initial_positions.len() || node_count != output.len() {
+        return Err("layout input buffers have inconsistent lengths");
+    }
+    let edges = layout_edges(from, to, lengths)?;
+    initial_layout_cancellable_with_gpu(edges, None, output, cancel, None)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn initial_layout_cancellable_with_gpu(
-    node_count: usize,
-    from: &[u32],
-    to: &[u32],
-    lengths: &[f32],
-    initial_positions: &[Pos2],
+    edges: Vec<Edge>,
+    component_offsets: Option<&[usize]>,
     output: &mut [Pos2],
     cancel: &AtomicBool,
     gpu: Option<&crate::gpu_layout::GpuRepulsion>,
 ) -> Result<(), &'static str> {
     check_cancel(cancel)?;
-    if from.len() != to.len()
-        || from.len() != lengths.len()
-        || initial_positions.len() != node_count
-        || output.len() != node_count
-    {
-        return Err("layout input buffers have inconsistent lengths");
-    }
+    let node_count = output.len();
     if node_count == 0 {
         return Ok(());
     }
 
     // FMMM starts from a simple loop-free graph. Parallel/reversed edges are
     // collapsed and their ideal lengths are averaged.
-    let edges = simplify_edges(node_count, from, to, lengths, cancel)?;
-    let components = split_components(node_count, edges, cancel)?;
+    let edges = simplify_layout_edges(node_count, edges, cancel)?;
+    let components = if let Some(offsets) = component_offsets {
+        debug_assert_eq!(offsets.last().copied(), Some(node_count));
+        split_at_component_offsets(edges, offsets, cancel)?
+    } else {
+        split_components(node_count, edges, cancel)?
+    };
 
     let solved: Vec<ComponentResult> = components
         .into_par_iter()
@@ -412,6 +402,58 @@ pub fn initial_layout_cancellable_with_gpu(
     }
 }
 
+/// The assembly view already groups connected components. Sorted simple
+/// edges fall into the same contiguous ranges, so no connectivity scan or
+/// component-local lookup table is needed.
+fn split_at_component_offsets(
+    mut edges: Vec<Edge>,
+    offsets: &[usize],
+    cancel: &AtomicBool,
+) -> Result<Vec<ComponentWork>, &'static str> {
+    let mut components = Vec::with_capacity(offsets.len().saturating_sub(1));
+    for pair in offsets.windows(2).rev() {
+        check_cancel(cancel)?;
+        let (start, end) = (pair[0], pair[1]);
+        let mut local = if start == 0 {
+            std::mem::take(&mut edges)
+        } else {
+            let split = edges.partition_point(|edge| (edge.a as usize) < start);
+            edges.split_off(split)
+        };
+        debug_assert!(local.last().is_none_or(|edge| (edge.a as usize) < end));
+        if start != 0 {
+            local
+                .par_iter_mut()
+                .with_min_len(PAR_BLOCK)
+                .for_each(|edge| {
+                    debug_assert!((edge.b as usize) < end);
+                    edge.a -= start as u32;
+                    edge.b -= start as u32;
+                });
+        }
+        components.push(ComponentWork {
+            global_nodes: (start..end).collect(),
+            edges: local,
+        });
+    }
+    components.reverse();
+    Ok(components)
+}
+
+#[cfg(test)]
+fn layout_edges(from: &[u32], to: &[u32], lengths: &[f32]) -> Result<Vec<Edge>, &'static str> {
+    if from.len() != to.len() || from.len() != lengths.len() {
+        return Err("layout input buffers have inconsistent lengths");
+    }
+    Ok(from
+        .iter()
+        .zip(to)
+        .zip(lengths)
+        .map(|((&a, &b), &desired)| Edge { a, b, desired })
+        .collect())
+}
+
+#[cfg(test)]
 fn simplify_edges(
     node_count: usize,
     from: &[u32],
@@ -419,24 +461,44 @@ fn simplify_edges(
     lengths: &[f32],
     cancel: &AtomicBool,
 ) -> Result<Vec<Edge>, &'static str> {
+    simplify_layout_edges(node_count, layout_edges(from, to, lengths)?, cancel)
+}
+
+fn simplify_layout_edges(
+    node_count: usize,
+    mut edges: Vec<Edge>,
+    cancel: &AtomicBool,
+) -> Result<Vec<Edge>, &'static str> {
     check_cancel(cancel)?;
-    if from
+    if edges
         .par_iter()
-        .chain(to.par_iter())
-        .any(|&node| node as usize >= node_count)
+        .any(|edge| edge.a as usize >= node_count || edge.b as usize >= node_count)
     {
         return Err("layout edge endpoint is out of range");
     }
-    // `collect` preserves input order, which the stable merge relies on.
-    let keyed: Vec<(u64, f32)> = from
-        .par_iter()
-        .zip(to.par_iter())
-        .zip(lengths.par_iter())
-        .filter(|((a, b), _)| a != b)
-        .map(|((&a, &b), &desired)| (edge_key(a, b), desired.max(1.0)))
-        .collect();
+    edges.retain(|edge| edge.a != edge.b);
+    edges.par_iter_mut().for_each(|edge| {
+        if edge.a > edge.b {
+            std::mem::swap(&mut edge.a, &mut edge.b);
+        }
+    });
     check_cancel(cancel)?;
-    let edges = merge_keyed_lengths(keyed);
+    // Keep reciprocal links in input order for deterministic averaging.
+    // Sorting the packed springs directly avoids another edge-sized key table.
+    edges.par_sort_by_key(|edge| (edge.a, edge.b));
+    let edges = edges
+        .par_chunk_by(|a, b| a.a == b.a && a.b == b.b)
+        .map(|group| {
+            let sum = group
+                .iter()
+                .map(|edge| edge.desired.max(1.0) as f64)
+                .sum::<f64>();
+            Edge {
+                desired: (sum / group.len() as f64) as f32,
+                ..group[0]
+            }
+        })
+        .collect();
     check_cancel(cancel)?;
     Ok(edges)
 }
@@ -1964,6 +2026,33 @@ fn concurrent_union(parent: &[AtomicU32], a: u32, b: u32) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn reused_component_offsets_give_the_same_layout_as_connectivity_discovery() {
+        let cancel = AtomicBool::new(false);
+        let from = [1, 0, 2, 0, 3, 5, 6, 6];
+        let to = [2, 1, 0, 2, 4, 4, 5, 3];
+        let lengths = [2.0, 3.0, 4.0, 3.0, 7.0, 4.0, 3.0, 6.0];
+        let mut discovered = [[0.0; 2]; 7];
+        let mut grouped = discovered;
+        initial_layout_cancellable_with_gpu(
+            layout_edges(&from, &to, &lengths).unwrap(),
+            None,
+            &mut discovered,
+            &cancel,
+            None,
+        )
+        .unwrap();
+        initial_layout_cancellable_with_gpu(
+            layout_edges(&from, &to, &lengths).unwrap(),
+            Some(&[0, 3, 7]),
+            &mut grouped,
+            &cancel,
+            None,
+        )
+        .unwrap();
+        assert_eq!(grouped, discovered);
+    }
+
     fn run(node_count: usize, edges: &[(u32, u32)]) -> Vec<Pos2> {
         let from: Vec<_> = edges.iter().map(|edge| edge.0).collect();
         let to: Vec<_> = edges.iter().map(|edge| edge.1).collect();
@@ -2475,18 +2564,14 @@ mod tests {
         let from: Vec<u32> = (0..count - 1).collect();
         let to: Vec<u32> = (1..count).collect();
         let lengths = vec![100.0; from.len()];
-        let initial = vec![[0.0; 2]; count as usize];
-        let mut output = initial.clone();
+        let mut output = vec![[0.0; 2]; count as usize];
         let Ok(gpu) = crate::gpu_layout::GpuRepulsion::new() else {
             eprintln!("skipping GPU test: no working compute adapter");
             return;
         };
         initial_layout_cancellable_with_gpu(
-            count as usize,
-            &from,
-            &to,
-            &lengths,
-            &initial,
+            layout_edges(&from, &to, &lengths).unwrap(),
+            None,
             &mut output,
             &AtomicBool::new(false),
             Some(&gpu),

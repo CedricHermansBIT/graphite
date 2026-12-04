@@ -53,6 +53,14 @@ endpoints and the full contig length; intermediate render points are interpolate
 afterward. This preserves the Bandage topology while keeping very large layouts
 practical.
 
+For components with at least four million segments, the Rust solver uses a
+single center particle for short segments (up to four layout-point spacings)
+and keeps endpoint particles for longer segments. A spring attached to a center
+includes the distance from that center to the segment end. After solving,
+Graphite orients short segments using their GFA links and restores their lengths
+and full interaction geometry. This reduces the size of the force solve and
+changes the initial placement of these very large components.
+
 Isolated contigs and unambiguous circular components bypass the native solver.
 This avoids running FMMM on hundreds of thousands of already-settled components.
 Their solved geometry is packed with the remaining components using a fast
